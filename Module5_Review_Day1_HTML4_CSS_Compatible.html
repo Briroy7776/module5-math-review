@@ -1,0 +1,1023 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "http://www.w3.org/TR/html4/loose.dtd">
+
+<html lang="en"><head><script type='text/css' >
+const lsijVersion = 1;
+
+
+
+class Flags {
+	constructor(url, terms) {
+		this.url = url;
+		this.matched = {};
+
+		this.terms = [];
+		terms.forEach((term) => {
+			let s = term.replace(/[\]{}?^$().*\\+|[]/g, '\\$&');
+			s = s.replace(/\\\*/g, '.*');
+			s = s.replace(/\\\?/g, '.');
+			let regex = new RegExp('\\b' + s + '\\b', 'gi');
+
+			this.terms.push({term: term, regex: regex});
+		});
+	}
+
+	report(flags) {
+		if (!flags.length) {
+			return;
+		}
+		console.debug('[LS Filter] sending -> ', flags);
+
+		const xhr = new XMLHttpRequest();
+		xhr.open('POST', document.location.origin + '/089d1bfdb4e54328a59574fb7ac4e473b32134ed9982a399929388d97e08f2dd/log_flag', true);
+		xhr.send(JSON.stringify({
+			url: this.url.href,
+			flags: flags,
+			at_epoch_ms: Date.now()
+		}));
+	}
+
+	matchTerms(input) {
+		const matches = [];
+		this.terms.forEach((term) => {
+			if (this.matched[term.term]) {
+				return;
+			}
+
+			const hits = input.match(term.regex);
+			if (!hits || !hits.length) {
+				return;
+			}
+
+			this.matched[term.term] = hits.length;
+			matches.push([term.term, hits.length]);
+		});
+
+		return matches;
+	}
+
+	scanIntentValue(value) {
+		const matches = this.matchTerms(value);
+		const changes = [];
+
+		matches.forEach((match) => {
+			match[2] = true; // mark as user entered
+			changes.push(match);
+		});
+
+		if (changes.length) {
+			this.report(changes);
+		}
+	}
+
+	scanIntentValues(values) {
+		values.forEach((value) => {
+			this.scanIntentValue(value);
+		});
+	}
+
+	scanIntentEvent(event) {
+		switch (event.target.tagName.toLowerCase()) {
+		case 'input':
+			let type = event.target.type || 'text';
+			type = type.toLowerCase();
+
+			// Dont scan password fields
+			if (type === 'password') {
+				return;
+			}
+
+			this.scanIntentValue(event.target.value);
+			break;
+
+		case 'textarea':
+			this.scanIntentValue(event.target.value);
+			break;
+
+		}
+	}
+
+	scanIntent() {
+		if (typeof(gatherIntent) === 'function') {
+			const intent = gatherIntent();
+			if (intent.length) {
+				this.scanIntentValues(intent);
+			}
+		}
+	}
+
+	onChange(event) {
+		this.scanIntentEvent(event);
+	}
+
+	onKeyup(event) {
+		this.scanIntentEvent(event);
+	}
+
+	bindDOM() {
+		document.addEventListener('change', this.onChange.bind(this));
+		document.addEventListener('keyup', this.onKeyup.bind(this));
+		setInterval(() => {
+			this.scanIntent();
+		}, 1000);
+	}
+}
+
+function initFlagScanning() {
+	const xhr = new XMLHttpRequest();
+	xhr.open('POST', document.location.origin + '/089d1bfdb4e54328a59574fb7ac4e473b32134ed9982a399929388d97e08f2dd/get_flags', false);
+	xhr.send(JSON.stringify({}));
+	
+	let terms = [];
+	if (xhr.status === 200) {
+		try {
+			terms = JSON.parse(xhr.responseText);
+		} catch (e) {
+			console.error('[LS Filter] failed to parse flagged terms:', e);
+		}
+	}
+
+	if (!terms.length) {
+		return;
+	}
+
+	console.debug('[LS Filter] init flag scanning');
+	const a = document.createElement('A');
+	a.href = window.location.href;
+	const flags = new Flags(a, terms);
+
+	
+	console.debug('[LS Filter] flagging intent');
+
+	if (typeof(initGatherIntent) === 'function') {
+		initGatherIntent();
+	}
+	flags.bindDOM();
+	
+};
+
+initFlagScanning();
+
+
+
+const blockImg = "/089d1bfdb4e54328a59574fb7ac4e473b32134ed9982a399929388d97e08f2dd/blocked-image-search.png";
+
+let hardBlockPolicy;
+
+function scoreUrl(body, callback) {
+  const xhr = new XMLHttpRequest();
+  const checkUrl = document.location.origin + '/089d1bfdb4e54328a59574fb7ac4e473b32134ed9982a399929388d97e08f2dd/log';
+  xhr.open('POST', checkUrl, true);
+  xhr.send(JSON.stringify(body));
+  xhr.onreadystatechange = function () {
+    if (xhr.readyState === 4) { // Request completed
+      if (this.status === 200 && xhr.responseText) {
+        try {
+          const score = JSON.parse(xhr.responseText);
+          if (callback) {
+            callback(score);
+          } else {
+            console.log('[LS Filter] score ->', score.allow);
+            if (score.redirect) {
+              window.location.href = score.redirect;
+              hardBlock();
+            } else if (score.reason === 'teacher_override' && score.classroomActive) {
+              startClassroomActivePoll(window.location.href);
+            }
+          }
+        } catch (err) {
+          console.error('[LS Filter] error parsing score response ->', err);
+          if (callback) {
+            callback({ allow: 'error', error: err.message });
+          }
+        }
+      } else {
+        // HTTP error or empty response
+        console.error('[LS Filter] score request failed ->', this.status, xhr.statusText);
+        if (callback) {
+          callback({ allow: 'error', error: `HTTP ${this.status}` });
+        }
+      }
+    }
+  };
+  
+  // Handle network errors
+  xhr.onerror = function() {
+    console.error('[LS Filter] score request network error');
+    if (callback) {
+      callback({ allow: 'error', error: 'network error' });
+    }
+  };
+  
+  // Handle timeout
+  xhr.ontimeout = function() {
+    console.error('[LS Filter] score request timeout');
+    if (callback) {
+      callback({ allow: 'error', error: 'timeout' });
+    }
+  };
+}
+
+function getHardBlockPolicy() {
+  if (typeof(trustedTypes) !== 'undefined' && !hardBlockPolicy) {
+    hardBlockPolicy = trustedTypes.createPolicy('hardBlock', {
+      createHTML: (string) => string
+    });
+  }
+  return hardBlockPolicy;
+}
+
+function hardBlock() {
+  pauseVideo();
+  const stopInt = setInterval(pauseVideo, 500);
+  setTimeout(() => {
+    const policy = getHardBlockPolicy();
+    if (policy) {
+      document.body.innerHTML = policy.createHTML(`<img src="${blockImg}" style="width: 100%; height: 100%">`);
+    } else {
+      document.body.innerHTML = `<img src="${blockImg}" style="width: 100%; height: 100%">`;
+    }
+    clearInterval(stopInt);
+  }, 3000)
+}
+
+function pauseVideo() {
+  const ea = document.getElementsByTagName('video');
+  if (ea.length == 0) { return; }
+  for (i in ea) {
+    if (typeof(ea[i].pause) !== 'function') { continue; }
+    console.debug('[LS Filter] paused ->', ea[i].paused);
+    if (!ea[i].paused) {
+      console.debug('[LS Filter] pause video');
+      ea[i].pause();
+    }
+    const e = ea[i].closest('ytd-channel-video-player-renderer');
+    if (e && e.style.display !== 'none') {
+      console.debug('[LS Filter] hide autoplay container');
+      e.style.display = 'none';
+    }
+  }
+}
+
+function startClassroomActivePoll(pageUrl) {
+  console.log('[LS Filter] classroom active — polling for allow removal');
+  const host = new URL(pageUrl).hostname;
+  const checkUrl = document.location.origin + '/089d1bfdb4e54328a59574fb7ac4e473b32134ed9982a399929388d97e08f2dd/classroomActiveCheck';
+  const interval = setInterval(function() {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', checkUrl, true);
+    xhr.setRequestHeader('Content-Type', 'application/json');
+    xhr.onreadystatechange = function() {
+      if (xhr.readyState === 4 && xhr.status === 200) {
+        try {
+          const resp = JSON.parse(xhr.responseText);
+          if (!resp.active) {
+            console.log('[LS Filter] classroom allow removed — rescoring');
+            clearInterval(interval);
+            window.location.href = pageUrl;
+          }
+        } catch (e) {
+          console.error('[LS Filter] error parsing classroom active check ->', e);
+        }
+      }
+    };
+    xhr.send(JSON.stringify({ host: host }));
+  }, 5000);
+}
+
+function onLoad() {
+  console.log('[LS Filter] loaded');
+  if (window.top === window.self) {
+    console.log('[LS Filter] top window: ' + window.location.href);
+    scoreUrl({ url: window.location.href }, false);
+  }
+}
+
+onLoad();
+
+</script><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Module 5 Test Review: Day 1</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Lexend:wght@400;500;600;700&display=swap">
+<style type="text/css">
+/* Conservative CSS: block/inline-block layout, fixed colors, no CSS variables, flexbox, grid, or sticky positioning. */
+* { box-sizing: border-box; }
+body { margin:0; padding:0 16px 48px; background:#f4f6f9; color:#14233a; font:18px/1.5 Arial, Helvetica, sans-serif; }
+.wrap { max-width:880px; margin:0 auto; }
+button { font:inherit; cursor:pointer; }
+:focus { outline:3px solid #2f6fc2; outline-offset:2px; }
+b { font-weight:bold; }
+.top { position:relative; z-index:2; background:#fff; border-bottom:1px solid #d3dbe6; margin:0 -16px; padding:10px 16px; }
+.top-in { max-width:880px; margin:0 auto; }
+.top-row { display:block; margin-bottom:8px; }
+.brand { font-weight:bold; font-size:17px; }
+.who { float:right; font-size:14px; color:#566882; }
+.chips { display:block; margin:6px 0; }
+.chip { display:inline-block; min-width:44px; margin:2px; padding:5px 9px; border:1px solid #d3dbe6; border-radius:6px; background:#fff; color:#566882; font-size:14px; font-weight:bold; }
+.chip.cur { border:2px solid #1f4e79; color:#1f4e79; }
+.chip.done { background:#e2f5e9; border-color:#1b7f45; color:#1b7f45; }
+.chip[disabled], .btn[disabled] { opacity:.5; cursor:default; }
+.bar { height:8px; background:#d3dbe6; overflow:hidden; }
+.bar>i { display:block; height:100%; width:0; background:#1b7f45; }
+h1 { font-size:30px; line-height:1.2; margin:28px 0 8px; }
+h2 { font-size:24px; margin:22px 0 4px; }
+.sub { color:#566882; margin:0 0 18px; }
+.stephead { margin:26px 0 12px; }
+.stephead h2 { display:inline; margin:0 8px 0 0; }
+.badge { display:inline-block; margin:3px; padding:3px 10px; border-radius:12px; background:#e8f1fc; color:#2f6fc2; font-size:13px; font-weight:bold; }
+.box { border:2px solid #d3dbe6; border-radius:10px; padding:14px 18px; margin:14px 0; overflow-x:auto; }
+.box h3 { margin:0 0 6px; font-size:14px; letter-spacing:1px; text-transform:uppercase; }
+.box p { margin:6px 0; }
+.learn { background:#e8f1fc; border-color:#2f6fc2; }
+.learn h3 { color:#2f6fc2; }
+.watch { background:#e6f5ec; border-color:#2a8a55; }
+.watch h3 { color:#2a8a55; }
+.hint { background:#fff5d1; border-color:#b88a00; font-size:16px; padding:10px 14px; margin:10px 0 0; }
+.hint h3 { color:#9a6a00; margin:0 0 2px; }
+.watch-body { display:block; }
+.watch-text { display:inline-block; vertical-align:top; width:55%; min-width:250px; }
+.watch-text .ln { padding:6px 0; }
+.watch-g { display:inline-block; vertical-align:top; width:40%; }
+.btn { display:inline-block; border:0; border-radius:8px; padding:11px 20px; font-weight:bold; background:#1f4e79; color:#fff; margin:3px; }
+.btn.ghost { background:#fff; color:#1f4e79; border:2px solid #1f4e79; }
+.btn.sm { padding:8px 14px; font-size:16px; }
+.nextrow { margin-top:10px; }
+.fr { display:inline-block; vertical-align:middle; margin:0 3px; line-height:1.15; text-align:center; }
+.fr>span { display:block; padding:0 4px; }
+.fr>span:last-child { border-top:2px solid currentColor; margin-top:2px; }
+.fr.fin { position:relative; }
+.fr.fin>input { display:block; }
+.fr.fin>input:last-child { border-top:2px solid #14233a; }
+.in { font:inherit; font-weight:bold; width:4.6em; padding:6px 8px; border:2px solid #d3dbe6; border-radius:6px; background:#fff; color:#14233a; text-align:center; }
+.in.sm { width:3.6em; padding:4px 6px; }
+.in.ok { border-color:#1b7f45; background:#e2f5e9; }
+.in.bad { border-color:#c0352a; background:#fdebe8; }
+.in.simp { border-color:#b88a00; background:#fff1c9; }
+.chs { display:inline-block; vertical-align:middle; }
+.chb { display:inline-block; margin:3px; padding:7px 14px; border:2px solid #d3dbe6; border-radius:7px; background:#fff; color:#14233a; }
+.chb.on { border-color:#1f4e79; background:#e8f1fc; font-weight:bold; }
+.chb.ok { border-color:#1b7f45; background:#e2f5e9; }
+.chb.bad { border-color:#c0352a; background:#fdebe8; }
+.eq { margin:10px 0; }
+table.dt { border-collapse:collapse; margin:8px 0; }
+table.dt td, table.dt th { border:1px solid #14233a; padding:5px 10px; text-align:center; min-width:64px; }
+table.dt th { background:#e8f1fc; }
+table.dt tr.rr td { background:#fff5d1; }
+.num { font-family:Arial,Helvetica,sans-serif; }
+.locked { opacity:.45; }
+.lockmsg { margin:8px 0; color:#566882; font-size:15px; }
+.item { background:#fff; border:1px solid #d3dbe6; border-radius:10px; padding:16px 18px; margin:14px 0; overflow-x:auto; }
+.item.done { border-color:#1b7f45; }
+.item .tag { margin-bottom:6px; color:#566882; font-weight:bold; }
+.star { color:#d49a00; font-size:20px; }
+.item p { margin:6px 0; }
+.gr { max-width:100%; height:auto; display:block; margin:8px 0; }
+.acts { margin-top:14px; }
+.fb { margin-top:12px; padding:10px 14px; border-radius:8px; font-size:17px; }
+.fb.good { background:#e2f5e9; color:#1b7f45; font-weight:bold; }
+.fb.bad { background:#fdebe8; color:#c0352a; }
+.fb.warn { background:#fff1c9; color:#9a6a00; }
+.sol { margin-top:12px; padding:10px 14px; border-radius:8px; background:#e6f5ec; border:1px dashed #2a8a55; font-size:16px; }
+.sol b.t { color:#2a8a55; }
+.gate { margin:24px 0; padding:16px 18px; border-radius:10px; background:#fff; border:1px solid #d3dbe6; }
+.more { margin:8px 0 0; }
+.tiles { margin:16px 0; }
+.tile { display:inline-block; vertical-align:top; width:44%; min-height:75px; margin:4px; background:#fff; border:1px solid #d3dbe6; border-radius:8px; padding:12px 14px; }
+.tile b { display:block; font-size:26px; line-height:1.1; }
+.tile span { font-size:14px; color:#566882; }
+table.sum { width:100%; border-collapse:collapse; margin:10px 0; font-size:16px; }
+table.sum th, table.sum td { padding:8px 10px; border-bottom:1px solid #d3dbe6; text-align:left; }
+.pill { font-size:13px; font-weight:bold; padding:2px 9px; border-radius:10px; }
+.pill.g { background:#e2f5e9; color:#1b7f45; }
+.pill.y { background:#fff1c9; color:#9a6a00; }
+.pill.r { background:#fdebe8; color:#c0352a; }
+textarea.copy { width:100%; min-height:150px; font:14px/1.45 monospace; padding:10px; border:1px solid #d3dbe6; border-radius:8px; background:#fff; color:#14233a; }
+input.name { font:inherit; padding:12px 14px; border:2px solid #d3dbe6; border-radius:8px; background:#fff; color:#14233a; width:100%; max-width:340px; }
+.how { margin:14px 0; padding:0; list-style:none; }
+.how li { display:block; margin:10px 0; }
+.how i { display:inline-block; vertical-align:middle; font-style:normal; font-weight:bold; width:30px; height:30px; line-height:30px; text-align:center; border-radius:50%; background:#1f4e79; color:#fff; font-size:15px; margin-right:8px; }
+.gtxt { fill:#14233a; font: bold 11px Arial,sans-serif; stroke:#fff; stroke-width:3px; stroke-linejoin:round; }
+.ghint { fill:#566882; font:10px Arial,sans-serif; }
+.small { font-size:14px; color:#566882; }
+.plotw { margin:8px 0; border:2px solid transparent; border-radius:8px; padding:4px; display:inline-block; max-width:100%; }
+.plotw.ok { border-color:#1b7f45; }
+.plotw.bad { border-color:#c0352a; }
+.hot { fill:transparent; stroke:none; cursor:pointer; }
+.hot:hover { fill:#2f6fc2; fill-opacity:.35; }
+.hot.on { fill:#2563c9; fill-opacity:1; stroke:#14233a; stroke-width:1.5; }
+svg.gr { width:100%; height:auto; }
+.item,.box { overflow-x:auto; }
+[hidden] { display:none !important; }
+@media screen and (max-width:480px) {
+  body { font-size:16px; }
+  table.dt td, table.dt th { padding:4px 5px; min-width:0; font-size:15px; }
+  .in { width:3.8em; padding:5px 4px; }
+  .in.pt { width:6.2em; }
+  .watch-text, .watch-g { display:block; width:100%; }
+  .tile { width:95%; }
+}
+</style>
+
+<div id="top" class="top" hidden><div class="top-in">
+  <div class="top-row"><span class="brand">Module 5 Review: Day 1</span><span class="who" id="who"></span></div>
+  <div class="chips" id="chips"></div>
+  <div class="bar" aria-hidden="true"><i id="barfill"></i></div>
+</div></div>
+<div class="wrap" id="app"></div>
+
+<script>
+"use strict";
+/* ---------- helpers ---------- */
+const MINUS="−";
+const fmt=n=>(n<0?MINUS+Math.abs(n):String(n));
+const gcd=(a,b)=>b?gcd(b,a%b):Math.abs(a);
+const fr=(n,d)=>`<span class="fr"><span>${n}</span><span>${d}</span></span>`;
+const rnd=(a,b)=>a+Math.floor(Math.random()*(b-a+1));
+const pick=a=>a[Math.floor(Math.random()*a.length)];
+function parseNum(s){
+  s=String(s).trim().replace(/[−–—]/g,"-").replace(/,/g,"");
+  if(/^-?\d+(\.\d+)?$/.test(s))return Number(s);
+  const m=s.match(/^(-?\d+)\s*\/\s*(\d+)$/); if(m&&Number(m[2])!==0)return Number(m[1])/Number(m[2]);
+  return NaN;
+}
+const target=a=>Array.isArray(a)?a[0]/a[1]:a;
+const ansText=a=>Array.isArray(a)?fr(fmt(a[0]),a[1]):fmt(a);
+const plain=a=>Array.isArray(a)?`${fmt(a[0])} over ${a[1]}`:fmt(a);
+function sf(n,d){const g=gcd(n,d);n/=g;d/=g;if(d<0){n=-n;d=-d;}return d===1?n:[n,d];}
+
+/* ---------- graphs (SVG) ---------- */
+function svgGraph(c){
+  const [x0,x1]=c.xr,[y0,y1]=c.yr,u=c.unit||30,uy=c.unity||u,pad=c.pad||26;
+  const gx=c.gx||1,gy=c.gy||1,lx=c.lx||gx,ly=c.ly||gy,fx=c.xfmt||fmt,fy=c.yfmt||fmt;
+  const left=pad+(c.ytitle?16:0),bot=pad+(c.xtitle?16:0),top=pad;
+  const W=(x1-x0)*u+left+pad,H=(y1-y0)*uy+top+bot;
+  const X=x=>left+(x-x0)*u,Y=y=>top+(y1-y)*uy;
+  const on=(v,o,st)=>Math.abs(((v-o)/st)%1)<1e-6||Math.abs(((v-o)/st)%1)>1-1e-6;
+  const cid="cp"+(c.cid||"x");
+  let s=`<svg class="gr" viewBox="0 0 ${W} ${H}" width="${W}" style="max-width:${Math.min(W,c.maxw||400)}px" role="img" aria-label="${c.alt||"coordinate graph"}"><defs><clipPath id="${cid}"><rect x="${X(x0)}" y="${Y(y1)}" width="${(x1-x0)*u}" height="${(y1-y0)*uy}"/></clipPath></defs>`;
+  s+=`<rect x="${X(x0)}" y="${Y(y1)}" width="${(x1-x0)*u}" height="${(y1-y0)*uy}" fill="#ffffff"/>`;
+  for(let x=x0;x<=x1+1e-9;x+=gx)s+=`<line x1="${X(x)}" y1="${Y(y0)}" x2="${X(x)}" y2="${Y(y1)}" stroke="#cfd7e2" stroke-width="1"/>`;
+  for(let y=y0;y<=y1+1e-9;y+=gy)s+=`<line x1="${X(x0)}" y1="${Y(y)}" x2="${X(x1)}" y2="${Y(y)}" stroke="#cfd7e2" stroke-width="1"/>`;
+  const ax=(x0<0&&x1>0)?0:x0,ay=(y0<0&&y1>0)?0:y0;
+  s+=`<line x1="${X(x0)}" y1="${Y(ay)}" x2="${X(x1)}" y2="${Y(ay)}" stroke="#14233a" stroke-width="2"/><line x1="${X(ax)}" y1="${Y(y0)}" x2="${X(ax)}" y2="${Y(y1)}" stroke="#14233a" stroke-width="2"/>`;
+  for(let x=x0;x<=x1+1e-9;x+=gx){if(!on(x,x0,lx))continue;if(x===0&&ax===0)continue;s+=`<text class="ghint" x="${X(x)}" y="${Y(ay)+14}" text-anchor="middle">${fx(x)}</text>`;}
+  for(let y=y0;y<=y1+1e-9;y+=gy){if(!on(y,y0,ly))continue;if(y===0&&ay===0)continue;s+=`<text class="ghint" x="${X(ax)-6}" y="${Y(y)+3.5}" text-anchor="end">${fy(y)}</text>`;}
+  if(c.xtitle)s+=`<text class="ghint" x="${X((x0+x1)/2)}" y="${H-4}" text-anchor="middle" style="font-size:11px">${c.xtitle}</text>`;
+  else s+=`<text class="ghint" x="${X(x1)+4}" y="${Y(ay)+4}" font-style="italic">x</text>`;
+  if(c.ytitle)s+=`<text class="ghint" transform="translate(11 ${Y((y0+y1)/2)}) rotate(-90)" text-anchor="middle" style="font-size:11px">${c.ytitle}</text>`;
+  else s+=`<text class="ghint" x="${X(ax)+6}" y="${Y(y1)-8}" font-style="italic">y</text>`;
+  if(c.line){
+    const [p,q]=c.line,m=(q[1]-p[1])/(q[0]-p[0]),b=p[1]-m*p[0];
+    s+=`<g clip-path="url(#${cid})"><line x1="${X(x0-1)}" y1="${Y(m*(x0-1)+b)}" x2="${X(x1+1)}" y2="${Y(m*(x1+1)+b)}" stroke="#14233a" stroke-width="2.4"/></g>`;
+  }
+  (c.segs||[]).forEach(g=>{s+=`<line x1="${X(g.a[0])}" y1="${Y(g.a[1])}" x2="${X(g.b[0])}" y2="${Y(g.b[1])}" stroke="${g.col||"#d23b2e"}" stroke-width="3" stroke-dasharray="${g.dash===false?"":"6 4"}" stroke-linecap="round"/>`;});
+  (c.tris||[]).forEach(t=>{
+    const P=t.P,Q=t.Q,sh=t.show||{rise:true,run:true},c1=t.c1||"#d23b2e",c2=t.c2||"#2563c9";
+    if(t.order==="hv"){
+      if(sh.run)s+=`<line x1="${X(P[0])}" y1="${Y(P[1])}" x2="${X(Q[0])}" y2="${Y(P[1])}" stroke="${c2}" stroke-width="4.5" stroke-linecap="round"/>`;
+      if(sh.rise)s+=`<line x1="${X(Q[0])}" y1="${Y(P[1])}" x2="${X(Q[0])}" y2="${Y(Q[1])}" stroke="${c1}" stroke-width="4.5" stroke-linecap="round"/>`;
+      return;}
+    if(sh.rise)s+=`<line x1="${X(P[0])}" y1="${Y(P[1])}" x2="${X(P[0])}" y2="${Y(Q[1])}" stroke="${c1}" stroke-width="4.5" stroke-linecap="round"/>`;
+    if(sh.run)s+=`<line x1="${X(P[0])}" y1="${Y(Q[1])}" x2="${X(Q[0])}" y2="${Y(Q[1])}" stroke="${c2}" stroke-width="4.5" stroke-linecap="round"/>`;
+    if(sh.rise&&t.rt)s+=`<text class="gtxt" x="${X(P[0])-7}" y="${Y((P[1]+Q[1])/2)+4}" text-anchor="end" style="fill:${c1}">${t.rt}</text>`;
+    if(sh.run&&t.nt)s+=`<text class="gtxt" x="${X((P[0]+Q[0])/2)}" y="${Y(Q[1])+(Q[1]<P[1]?-9:17)}" text-anchor="middle" style="fill:${c2}">${t.nt}</text>`;
+  });
+  (c.pts||[]).forEach(p=>{
+    s+=`<circle cx="${X(p.x)}" cy="${Y(p.y)}" r="${p.big===false?4.5:5.5}" fill="${p.col||"#14233a"}"/>`;
+    if(p.l)s+=`<text class="gtxt" x="${X(p.x)+(p.dx??9)}" y="${Y(p.y)+(p.dy??-8)}" style="font-size:${p.fs||14}px">${p.l}</text>`;
+  });
+  if(c.plot){
+    for(let x=x0;x<=x1+1e-9;x+=gx)for(let y=y0;y<=y1+1e-9;y+=gy)
+      s+=`<circle class="hot" data-i="${c.pi}" data-x="${x}" data-y="${y}" cx="${X(x)}" cy="${Y(y)}" r="${Math.min(10,Math.max(6,Math.min(u*gx,uy*gy)/2.6))}"/>`;
+  }
+  return s+`</svg>`;
+}
+function boundsFor(pts,min=1){
+  const xs=pts.map(p=>p[0]),ys=pts.map(p=>p[1]);
+  return {xr:[Math.min(-0,...xs)-1,Math.max(0,...xs)+1],yr:[Math.min(0,...ys)-1,Math.max(0,...ys)+1]};
+}
+
+/* ---------- item builders ---------- */
+const hintsRR=["Start at A. First count UP or DOWN to the height of B. That is the rise.","Then count RIGHT to B. That is the run. Down is negative."];
+function rrItem(id,star,A,B,show,num){
+  const rise=B[1]-A[1],run=B[0]-A[0];
+  const bd=boundsFor([A,B]);
+  const cfg={...bd,line:[A,B],pts:[{x:A[0],y:A[1],l:"A",dx:-16,dy:-6},{x:B[0],y:B[1],l:"B",dx:8,dy:-8}],tris:show?[{P:A,Q:B}]:[],unit:bd.xr[1]-bd.xr[0]>9?28:32,cid:id};
+  return {id,star,gen:false,html:`<p>Go from <b>A</b> to <b>B</b>. Count the rise (up or down), then the run (right).</p>${svgGraph(cfg)}<div class="eq">rise = {0} <span style="width:18px"></span> run = {1}</div>`,
+    fields:[{k:"int",a:rise},{k:"int",a:run}],hints:hintsRR,
+    sol:`<b class="t">How:</b> From A go ${rise<0?"<b>down</b> "+Math.abs(rise)+" so the rise is "+fmt(rise):"<b>up</b> "+rise+" so the rise is "+rise}. Then go <b>right</b> ${run}, so the run is ${run}.`};
+}
+function slopeFromRR(id,star,rise,run){
+  const s=sf(rise,run);
+  return {id,star,html:`<p>A line has <b>rise = ${fmt(rise)}</b> and <b>run = ${run}</b>. What is the slope?</p><div class="eq">slope = ${fr(fmt(rise),run)} = {0} <span class="small">(make it as small as you can)</span></div>`,
+    fields:[{k:"frac",a:s,s:true}],hints:["slope = rise over run. Put the rise on top and the run on the bottom.","Simplify: divide the top and bottom by the same number."],
+    sol:`<b class="t">How:</b> slope = ${fr(fmt(rise),run)}${Array.isArray(s)||s!==rise/run?` = ${ansText(s)}`:""}`};
+}
+function twoPtItem(id,star,p,q,scaf){
+  const rise=q[1]-p[1],run=q[0]-p[0],s=sf(rise,run);
+  const t=n=>n<0?`(${fmt(n)})`:fmt(n);
+  return {id,star,html:`<p>Points <b>(${fmt(p[0])}, ${fmt(p[1])})</b> and <b>(${fmt(q[0])}, ${fmt(q[1])})</b>. The first point is on the left.</p>
+  <div class="eq">rise = ${fmt(q[1])} ${MINUS} ${t(p[1])} = {0}</div><div class="eq">run = ${fmt(q[0])} ${MINUS} ${t(p[0])} = {1}</div>
+  <div class="eq">slope = ${fr("rise","run")} = {2} <span class="small">(simplified)</span></div>`,
+    fields:[{k:"int",a:rise},{k:"int",a:run},{k:"frac",a:s,s:true}],
+    hints:["rise = 2nd y minus 1st y. run = 2nd x minus 1st x. Same order both times.","Subtracting a negative means adding: 3 "+MINUS+" ("+MINUS+"2) = 3 + 2 = 5.","Put the rise on top, the run on the bottom, then simplify."],
+    sol:`<b class="t">How:</b> rise = ${fmt(q[1])} ${MINUS} ${t(p[1])} = ${fmt(rise)}. run = ${fmt(q[0])} ${MINUS} ${t(p[0])} = ${fmt(run)}. slope = ${fr(fmt(rise),fmt(run))} = ${ansText(s)}.`};
+}
+function rateItem(id,star,o){
+  const rise=o.m*(o.x2-o.x1),run=o.x2-o.x1;
+  return {id,star,html:`<p>${o.story}</p><p><b>Points (${o.xn}, ${o.yn}):</b> (${o.x1}, ${o.m*o.x1}) and (${o.x2}, ${o.m*o.x2})</p>
+  <div class="eq">rise = ${o.m*o.x2} ${MINUS} ${o.m*o.x1} = {0} <span style="width:12px"></span> run = ${o.x2} ${MINUS} ${o.x1} = {1}</div>
+  <div class="eq">slope = {2}</div>
+  <div class="eq">That means ${o.m} ___ per ${o.xu}. Pick the unit:&nbsp;{3}</div>`,
+    fields:[{k:"int",a:rise},{k:"int",a:run},{k:"int",a:o.m},{k:"choice",opts:[o.yn,o.xn],a:0}],
+    hints:["rise = bigger y minus smaller y. run = bigger x minus smaller x.","slope = rise over run. Divide the two numbers.","Slope is a rate: how much y changes per 1 x. The blank is the y unit."],
+    sol:`<b class="t">How:</b> rise = ${rise}, run = ${run}, slope = ${fr(rise,run)} = ${o.m}. That means ${o.m} ${o.yn} per ${o.xu}.`};
+}
+function tblHtml(xs,ys,idxs){
+  return `<table class="dt"><tr><th>x</th>${xs.map(v=>`<td>${v}</td>`).join("")}</tr><tr><th>y</th>${ys.map(v=>`<td>${v}</td>`).join("")}</tr><tr class="rr"><th>${fr("y","x")}</th>${idxs.map(i=>`<td>{${i}}</td>`).join("")}</tr></table>`;
+}
+function tableItem(id,star,xs,ys){
+  const r=ys.map((y,i)=>y/xs[i]),prop=r.every(v=>Math.abs(v-r[0])<1e-9);
+  const fields=ys.map((y,i)=>({k:"frac",a:sf(y,xs[i]),tol:.06,loose:true}));
+  fields.push({k:"choice",opts:["YES","NO"],a:prop?0:1});
+  let tail=`<div class="eq">Proportional? {${xs.length}}</div>`;
+  if(prop){fields.push({k:"frac",a:sf(ys[0],xs[0]),s:true});tail+=`<div class="eq">If YES: y = {${xs.length+1}} x</div>`;}
+  const rs=ys.map((y,i)=>`${y}÷${xs[i]}`);
+  return {id,star,html:`<p>Divide <b>y by x</b> in each column. Type your answers in the yellow row.</p>${tblHtml(xs,ys,xs.map((_,i)=>i))}${tail}`,
+    fields,hints:["Divide the y on the bottom row by the x above it. Do every column.","If all the answers are the same number, it IS proportional. That number is m.","If even one answer is different, it is NOT proportional."],
+    sol:`<b class="t">How:</b> ${ys.map((y,i)=>`${y} ÷ ${xs[i]} = ${plain(sf(y,xs[i]))}`).join(", ")}. ${prop?`All the same, so <b>YES</b>. m = ${plain(sf(ys[0],xs[0]))}, so y = ${plain(sf(ys[0],xs[0]))}x.`:`They are not all the same, so <b>NO</b>.`}`};
+}
+function graphMItem(id,star,m,pt,gx,gy){
+  const [px,py]=pt;
+  const cfg={xr:[0,gx],yr:[0,gy],line:[[0,0],[px,py]],pts:[{x:0,y:0,big:false},{x:px,y:py,l:`(${px}, ${py})`,dx:9,dy:16,fs:13}],unit:gx>6?30:34,cid:id};
+  const s=sf(py,px);
+  return {id,star,html:`<p>The line goes through (0, 0) and the point <b>(${px}, ${py})</b>.</p>${svgGraph(cfg)}
+  <div class="eq">m = ${fr("y","x")} = ${fr("{0}","{1}")} </div><div class="eq">So the equation is y = {2} x <span class="small">(simplified)</span></div>`,
+    fields:[{k:"int",a:py},{k:"int",a:px},{k:"frac",a:s,s:true}],
+    hints:["Read the point as (x, y). The y goes on top, the x on the bottom.","Simplify the fraction if you can. Then write y = m x."],
+    sol:`<b class="t">How:</b> m = ${fr(py,px)} = ${ansText(s)}. The equation is y = ${ansText(s)} x.`};
+}
+function perItem(id,star,o,neg){
+  const m=neg?-o.m:o.m,pred=m*o.x;
+  const hint2=o.div?`Not given a "per" number? Divide: m = ${o.div[0]} ÷ ${o.div[1]}.`:`Look for the word "per" or "each". The number with it is m.`;
+  return {id,star,html:`<p>${o.story}</p><p class="small">x = ${o.xn}, y = ${o.yn}</p>
+  <div class="eq">m = {0}</div><div class="eq">Predict: y = m(${o.x}) = {1} ${o.unit}</div>`,
+    fields:[{k:"int",a:m},{k:"int",a:pred}],
+    hints:[hint2,neg?"It goes DOWN, so m is negative. Use a minus sign.":"The equation is y = m x. Put the x-value in for x.","Multiply m by "+o.x+" to predict."],
+    sol:`<b class="t">How:</b> m = ${fmt(m)}, so y = ${fmt(m)}x. When x = ${o.x}: y = ${fmt(m)}(${o.x}) = ${fmt(pred)} ${o.unit}.`};
+}
+function mcItem(id,star,q,opts,a,hints,sol){return {id,star,html:`<p>${q}</p><div class="eq">{0}</div>`,fields:[{k:"choice",opts,a}],hints,sol};}
+
+/* ---------- generators (fresh practice) ---------- */
+let gcount=0;
+const GEN={
+  A2(){const A=[rnd(-3,1),rnd(-3,3)],dx=rnd(1,4),dy=pick([-5,-4,-3,-2,-1,1,2,3,4,5]);return rrItem("g"+(++gcount),false,A,[A[0]+dx,A[1]+dy],Math.random()<.5);},
+  A3(){const run=rnd(2,6),rise=pick([-6,-4,-3,-2,2,3,4,5,6,8].filter(v=>v!==0));return slopeFromRR("g"+(++gcount),false,rise,run);},
+  A5(){const p=[rnd(-3,2),rnd(-4,5)];const q=[p[0]+rnd(1,5),p[1]+pick([-6,-4,-3,-2,2,3,4,6])];return twoPtItem("g"+(++gcount),false,p,q);},
+  A6(){const T=[{story:"A pool drains for a while.",xn:"minutes",yn:"gallons",xu:"minute"},{story:"A hiker walks at a steady speed.",xn:"hours",yn:"miles",xu:"hour"},{story:"A worker is paid by the hour.",xn:"hours",yn:"dollars",xu:"hour"},{story:"A printer is printing pages.",xn:"minutes",yn:"pages",xu:"minute"}];
+    const t=pick(T),x1=rnd(1,3);return rateItem("g"+(++gcount),false,{...t,m:rnd(2,9),x1,x2:x1+rnd(2,4)});},
+  B2(){const o=pick([{px:2,py:4,gx:5,gy:8},{px:3,py:3,gx:6,gy:6},{px:2,py:6,gx:4,gy:8},{px:4,py:6,gx:8,gy:8},{px:4,py:2,gx:8,gy:5},{px:3,py:9,gx:4,gy:9}]);return graphMItem("g"+(++gcount),false,null,[o.px,o.py],o.gx,o.gy);},
+  B3(){const T=[{story:n=>`A store sells pens for $${n} per box.`,xn:"boxes",yn:"dollars",unit:"dollars"},{story:n=>`A runner jogs ${n} miles per hour.`,xn:"hours",yn:"miles",unit:"miles"},{story:n=>`A plant grows ${n} centimeters each week.`,xn:"weeks",yn:"centimeters",unit:"centimeters"}];
+    const t=pick(T),m=rnd(2,9),x=rnd(3,9);return perItem("g"+(++gcount),false,{story:t.story(m)+` How much for ${x} ${t.xn}?`,xn:t.xn,yn:t.yn,unit:t.unit,m,x});},
+  B4(){const T=[{story:n=>`A pool drains ${n} gallons per minute.`,xn:"minutes",yn:"gallons",unit:"gallons"},{story:n=>`A candle burns down ${n} millimeters per hour.`,xn:"hours",yn:"millimeters",unit:"millimeters"},{story:n=>`A video game character loses ${n} health points per second.`,xn:"seconds",yn:"health points",unit:"health points"}];
+    const t=pick(T),m=rnd(2,8),x=rnd(2,6);return perItem("g"+(++gcount),false,{story:t.story(m)+` What is the change after ${x} ${t.xn}?`,xn:t.xn,yn:t.yn,unit:t.unit,m,x},true);}
+};
+GEN.B1=function(){const m=pick([2,3,4,5,6]),xs=pick([[1,2,3],[2,4,6],[1,3,5]]);let ys=xs.map(x=>m*x);if(Math.random()<.5)ys[rnd(0,2)]+=pick([1,2,-1]);return tableItem("g"+(++gcount),false,xs,ys);};
+
+/* ---------- lesson content: Module 5 Test Review, Day 1 ---------- */
+const STEPS=[];
+(function(){
+  const add=s=>STEPS.push(s);
+  const T2=(lx,xs,ly,ys)=>`<table class="dt"><tr><th>${lx}</th>${xs.map(v=>`<td>${v}</td>`).join("")}</tr><tr><th>${ly}</th>${ys.map(v=>`<td>${v}</td>`).join("")}</tr></table>`;
+  const mc=(id,q,opts,a,hints,sol)=>mcItem(id,true,q,opts,a,hints,sol);
+  const M="−";
+
+  /* ===== 1. Similar triangles ===== */
+  const gPQ={xr:[0,13],yr:[0,7],unit:26,unity:26,lx:2,ly:2,cid:"pq",line:[[0,0],[13,6.5]],
+    pts:[{x:2,y:1,l:"P",dx:-16,dy:-6,big:false},{x:4,y:1,l:"Q",dx:8,dy:16,big:false},{x:4,y:2,l:"R",dx:-16,dy:-6,big:false},{x:6,y:3,l:"S",dx:-16,dy:-6,big:false},{x:12,y:3,l:"T",dx:8,dy:16,big:false},{x:12,y:6,l:"U",dx:-16,dy:-6,big:false}],
+    tris:[{P:[2,1],Q:[4,2],order:"hv",c1:"#d23b2e",c2:"#d23b2e"},{P:[6,3],Q:[12,6],order:"hv",c1:"#2563c9",c2:"#2563c9"}]};
+  const gsw={xr:[-1,4],yr:[-4,4],unit:34,cid:"s1",line:[[0,-3],[3,3]],pts:[{x:0,y:-3,big:false},{x:1,y:-1,big:false},{x:2,y:1,big:false},{x:3,y:3,big:false}]};
+  add({id:"1",title:"Similar Triangles and Slope",min:6,gen:null,
+    learn:`<p>Two triangles are <b>similar</b> when they have the <b>same shape</b> but different sizes.</p><p>Triangles drawn on the same line are similar. Their <b>rise-to-run ratios are equal</b>, and that ratio is the <b>slope</b> of the line.</p><div class="eq">slope = ${fr("rise","run")}</div>`,
+    watch:{graph:s=>svgGraph({...gsw,tris:[{P:[1,-1],Q:[2,1],c1:"#d23b2e",c2:"#d23b2e",show:{rise:s>=1,run:s>=1}},{P:[0,-3],Q:[3,3],c1:"#2563c9",c2:"#2563c9",show:{rise:s>=3,run:s>=3}}]}),
+      steps:[`The <b style="color:#d23b2e">small red triangle</b>: it goes up 2 and right 1. rise = 2, run = 1.`,`Its slope is ${fr(2,1)} = 2.`,`The <b style="color:#2563c9">big blue triangle</b>: it goes up 6 and right 3. rise = 6, run = 3. Its slope is ${fr(6,3)} = 2.`,"The two triangles are <b>similar</b>. Their rise-to-run ratios are <b>equal</b> (both 2). That number is the slope of the line."]},
+    pviz:svgGraph(gPQ)+`<p class="small">Use this picture for problems 1, 2, and 3. △PQR is red. △STU is blue.</p>`,
+    items:[
+      mc("1-1","How is △PQR related to △STU?",["They are similar (same shape, different size)","They are the same size","They are not related"],0,["Look at the picture. Both triangles sit on the same line and have the same shape."],"They have the same shape but different sizes, so they are <b>similar</b> triangles."),
+      mc("1-2","What is true about the rise-to-run ratios for the two triangles?",["They are equal","The big triangle has the bigger ratio","The small triangle has the bigger ratio"],0,["Find rise over run for each triangle. △PQR: up 1, right 2. △STU: up 3, right 6."],`△PQR: ${fr(1,2)}. △STU: ${fr(3,6)} = ${fr(1,2)}. The ratios are <b>equal</b>.`),
+      {id:"1-3",star:true,html:`<p>What is the slope of the line? Use the small triangle △PQR. Count from P to Q (right) and from Q to R (up).</p><div class="eq">rise = {0} &nbsp;&nbsp; run = {1}</div><div class="eq">slope = ${fr("rise","run")} = {2} <span class="small">(simplified)</span></div>`,
+        fields:[{k:"int",a:1},{k:"int",a:2},{k:"frac",a:[1,2],s:true}],hints:["From P go right to Q. That is the run. Then go up to R. That is the rise.","slope = rise over run. Put the rise on top."],sol:`<b class="t">How:</b> From P right 2 to Q (run = 2). Up 1 to R (rise = 1). slope = ${fr(1,2)}. The big triangle gives ${fr(3,6)} = ${fr(1,2)} too.`}
+    ]});
+
+  /* ===== 2. Slope from graph and points ===== */
+  const gW2={xr:[-4,4],yr:[-3,6],unit:32,cid:"w2",line:[[-2,-1],[2,5]],pts:[{x:-2,y:-1,l:"A",dx:-16,dy:-4},{x:2,y:5,l:"B",dx:8,dy:-8}]};
+  add({id:"2",title:"Find the Slope: Graphs and Points",min:10,gen:"A5",
+    learn:`<p><b>From a graph:</b> pick two dots. Start at the <b>left</b> dot. Count <b>UP or DOWN</b> (rise), then <b>RIGHT</b> (run). Up is positive, down is negative.</p><p><b>From two points:</b> rise = 2nd y ${M} 1st y, run = 2nd x ${M} 1st x.</p><div class="eq">slope = ${fr("rise","run")}</div><p><b>Simplify</b> the fraction. A line that goes <b>down</b> to the right has a <b>negative</b> slope.</p>`,
+    watch:{graph:s=>svgGraph({...gW2,tris:[{P:[-2,-1],Q:[2,5],rt:"rise = 6",nt:"run = 4",show:{rise:s>=2,run:s>=3}}]}),
+      steps:["<b>Start at A</b>, the left dot. We will go to B.","<b>Rise:</b> count <b>UP</b> from A to the height of B. That is 6. <b>rise = 6</b>","<b>Run:</b> count <b>RIGHT</b> to B. That is 4. <b>run = 4</b>",`<b>Slope:</b> ${fr(6,4)}. Divide the top and bottom by 2: ${fr(3,2)}. <b>slope = ${fr(3,2)}</b>`,`<b>Two points, no graph?</b> Use (1, 2) and (4, 8). rise = 8 ${M} 2 = 6. run = 4 ${M} 1 = 3. slope = ${fr(6,3)} = 2.`]},
+    items:[
+      {id:"2-1",star:true,html:`<p>Find the slope of the line. Use the two dots.</p>${svgGraph({xr:[-5,5],yr:[-5,5],unit:30,cid:"q4",line:[[0,-2],[2,2]],pts:[{x:1,y:0,l:"A",dx:8,dy:16},{x:2,y:2,l:"B",dx:8,dy:-6}]})}<div class="eq">rise = {0} &nbsp;&nbsp; run = {1}</div><div class="eq">slope = {2}</div>`,
+        fields:[{k:"int",a:2},{k:"int",a:1},{k:"frac",a:2,s:true}],hints:["Start at A (the left dot). Count UP to the height of B. That is the rise.","Then count RIGHT to B. That is the run.","slope = rise over run."],sol:`<b class="t">How:</b> From A go up 2 (rise = 2), then right 1 (run = 1). slope = ${fr(2,1)} = 2.`},
+      {id:"2-2",star:true,html:`<p>Find the slope of the line. Use the two dots. This line goes <b>down</b> to the right.</p>${svgGraph({xr:[-5,5],yr:[-4,4],unit:30,cid:"q5",line:[[-3,1],[3,-1]],pts:[{x:-3,y:1,l:"A",dx:-4,dy:-12},{x:3,y:-1,l:"B",dx:6,dy:-10}]})}<div class="eq">rise = {0} &nbsp;&nbsp; run = {1}</div><div class="eq">slope = ${fr("rise","run")} = {2} <span class="small">(simplified)</span></div>`,
+        fields:[{k:"int",a:-2},{k:"int",a:6},{k:"frac",a:[-1,3],s:true}],hints:["Start at A (the left dot). The line goes DOWN to B, so the rise is negative.","Count down 2 squares: rise = −2. Count right 6 squares: run = 6.","Put −2 on top, 6 on the bottom, then simplify by dividing by 2."],sol:`<b class="t">How:</b> From A go down 2 (rise = ${M}2), right 6 (run = 6). ${fr(M+"2",6)} = ${fr(M+"1",3)}.`},
+      twoPtItem("2-3",true,[3,1],[5,9])
+    ]});
+
+  /* ===== 3. Equation from graph ===== */
+  const gB={xr:[0,5],yr:[0,8],unit:34,cid:"bw",line:[[0,0],[2,6]],pts:[{x:0,y:0,big:false},{x:2,y:6,l:"(2, 6)",dx:9,dy:16,fs:13}]};
+  add({id:"3",title:"Write an Equation from a Graph",min:10,gen:"B2",
+    learn:`<p>A proportional line goes through <b>(0, 0)</b>. Its equation is <b>y = m x</b>, where <b>m</b> is the <b>slope</b>.</p><p>To find m: pick a dot on the line (not (0, 0)). Read its <b>(x, y)</b>. Then:</p><div class="eq">m = ${fr("y","x")}</div><p>If the line goes <b>down</b> to the right, m is <b>negative</b>.</p>`,
+    watch:{graph:s=>svgGraph(gB),steps:["The line goes through (0, 0) and the dot at <b>(2, 6)</b>. So x = 2 and y = 6.",`m = ${fr("y","x")} = ${fr(6,2)} = <b>3</b>`,"Write the equation: <b>y = 3x</b>."]},
+    items:[
+      {id:"3-1",star:true,html:`<p>Write an equation for the graph. Use the dot at <b>(4, ${M}2)</b>.</p>${svgGraph({xr:[-5,5],yr:[-3,3],unit:32,cid:"q7",line:[[0,0],[4,-2]],pts:[{x:-2,y:1,l:"(−2, 1)",dx:-6,dy:-10,fs:12},{x:4,y:-2,l:"(4, −2)",dx:-4,dy:-12,fs:12}]})}<div class="eq">m = ${fr("y","x")} = ${fr("{0}","{1}")}</div><div class="eq">The equation is y = {2} x <span class="small">(simplified)</span></div>`,
+        fields:[{k:"int",a:-2},{k:"int",a:4},{k:"frac",a:[-1,2],s:true}],hints:["The dot is (4, −2). So x = 4 and y = −2. Put y on top.","The line goes down, so the slope is negative. Simplify −2 over 4 by dividing by 2.","The equation is y = m x. Put your simplified m in the box."],sol:`<b class="t">How:</b> m = ${fr(M+"2",4)} = ${fr(M+"1",2)}. The equation is <b>y = ${M}${fr(1,2)}x</b>.`},
+      {id:"3-2",star:true,html:`<p>Kai's earnings. Write an equation. Use the dot at <b>(4, 30)</b>. Time is in hours and earnings are in dollars.</p>${svgGraph({xr:[0,20],yr:[0,150],gx:4,gy:30,lx:4,ly:30,unit:17,unity:1.4,cid:"kai",xtitle:"Time worked (hours)",ytitle:"Earnings ($)",maxw:420,line:[[0,0],[20,150]],pts:[{x:4,y:30,l:"(4, 30)",dx:8,dy:16,fs:12},{x:12,y:90,l:"(12, 90)",dx:8,dy:16,fs:12}]})}<div class="eq">m = ${fr("y","x")} = ${fr("{0}","{1}")}</div><div class="eq">The equation is y = {2} x <span class="small">(you can write 7.5)</span></div>`,
+        fields:[{k:"int",a:30},{k:"int",a:4},{k:"frac",a:[15,2],s:true}],hints:["x = 4 and y = 30. Put y on top.","Divide 30 by 4. You get 7.5.","The equation is y = 7.5x."],sol:`<b class="t">How:</b> m = ${fr(30,4)} = 7.5 dollars per hour. The equation is <b>y = 7.5x</b>. (Check with the other dot: 7.5 × 12 = 90 ✓.)`}
+    ]});
+
+  /* ===== 4. Equation from table ===== */
+  add({id:"4",title:"Write an Equation from a Table",min:8,gen:"B1",
+    learn:`<p>For a proportional table, divide <b>y by x</b> in <b>every column</b>. If you get the <b>same number</b> each time, that number is <b>m</b>.</p><div class="eq">m = ${fr("y","x")} &nbsp;&nbsp; equation: <b>y = m x</b></div><p>If the numbers are negative, <b>m is negative</b>. Simplify your fraction.</p>`,
+    watch:{graph:null,steps:[`<b>Table:</b> x = 2, 4, 6 and y = 10, 20, 30.`,`Divide y by x: ${fr(10,2)} = 5, ${fr(20,4)} = 5, ${fr(30,6)} = 5.`,"Same number every time, so <b>m = 5</b>. The equation is <b>y = 5x</b>.",`<b>Negative example:</b> x = 3, 6 and y = ${M}6, ${M}12. ${fr(M+"6",3)} = ${M}2 and ${fr(M+"12",6)} = ${M}2. So <b>y = ${M}2x</b>.`]},
+    items:[
+      {id:"4-1",star:true,html:`<p>Write an equation for the table. Divide y by x in each column.</p><p class="small">x = time (minutes), y = distance (feet)</p>${tblHtml([5,8,12],[75,120,180],[0,1,2])}<div class="eq">The equation is y = {3} x</div>`,
+        fields:[{k:"frac",a:15},{k:"frac",a:15},{k:"frac",a:15},{k:"frac",a:15}],hints:["Column 1: y is 75 and x is 5. Divide 75 by 5.","Do all three columns. Are they the same?","m is the number you got. Write y = m x."],sol:`<b class="t">How:</b> ${fr(75,5)} = 15, ${fr(120,8)} = 15, ${fr(180,12)} = 15. All the same, so m = 15 and <b>y = 15x</b>.`},
+      {id:"4-2",star:true,html:`<p>Write an equation for the table. The numbers are negative, so <b>m will be negative</b>. Simplify each ratio.</p>${tblHtml([12,8,20,32],[M+"9",M+"6",M+"15",M+"24"],[0,1,2,3])}<div class="eq">The equation is y = {4} x</div>`,
+        fields:[{k:"frac",a:[-3,4],s:true},{k:"frac",a:[-3,4],s:true},{k:"frac",a:[-3,4],s:true},{k:"frac",a:[-3,4],s:true},{k:"frac",a:[-3,4],s:true}],hints:["Column 1: y is −9 and x is 12. Write −9 over 12, then simplify by dividing by 3.","Check the other columns. They should simplify to the same fraction.","The equation is y = m x. Use the negative fraction for m."],sol:`<b class="t">How:</b> ${fr(M+"9",12)} = ${fr(M+"3",4)}. ${fr(M+"6",8)}, ${fr(M+"15",20)}, ${fr(M+"24",32)} all equal ${fr(M+"3",4)}. So <b>y = ${M}${fr(3,4)}x</b>.`}
+    ]});
+
+  /* ===== 5. Caleb's run ===== */
+  const gCal={xr:[0,44],yr:[0,10],gx:4,gy:1,lx:8,ly:2,unit:8,unity:22,cid:"cal",xtitle:"Time (min)",ytitle:"Distance run (mi)",maxw:460,line:[[0,0],[44,5.5]],
+    pts:[{x:0,y:0,big:false},{x:8,y:1,big:false},{x:16,y:2,big:false},{x:24,y:3,big:false},{x:40,y:5,big:false}]};
+  add({id:"5",title:"Caleb's Run: Points, Slope, Equation",min:8,gen:null,
+    learn:`<p><b>Find points:</b> look for places where the line crosses a <b>corner of the grid</b>. Read each as (x, y): x from the bottom, y from the side.</p><p><b>Slope:</b> use two of the points. slope = rise over run.</p><p><b>Equation:</b> for a line through (0, 0), <b>y = m x</b> where m is the slope.</p>`,
+    watch:{graph:s=>svgGraph({xr:[0,6],yr:[0,10],unit:34,cid:"w5",line:[[0,0],[6,9]],pts:s>=2?[{x:0,y:0,l:"(0, 0)",dx:8,dy:-8,fs:11},{x:2,y:3,l:"(2, 3)",dx:8,dy:16,fs:11},{x:4,y:6,l:"(4, 6)",dx:8,dy:16,fs:11},{x:6,y:9,l:"(6, 9)",dx:-60,dy:-6,fs:11}]:[]}),
+      steps:["Here is a different line. Find where it crosses corners of the grid.","Four points: <b>(0, 0), (2, 3), (4, 6), (6, 9)</b>.",`<b>Slope:</b> use (2, 3) and (4, 6). rise = 6 ${M} 3 = 3. run = 4 ${M} 2 = 2. slope = ${fr(3,2)}.`,`<b>Equation:</b> y = m x, so <b>y = ${fr(3,2)}x</b>.`]},
+    pviz:svgGraph(gCal)+`<p class="small">Caleb's Run: time in minutes, distance in miles. The dots are on corners of the grid.</p>`,
+    items:[
+      {id:"5-1",star:true,distinct:true,html:`<p><b>A.</b> Identify four different points on the line. Type each as (x, y). Start with (0, 0).</p><div class="eq">{0} &nbsp; {1} &nbsp; {2} &nbsp; {3}</div>`,
+        fields:[0,1,2,3].map(i=>({k:"pt",line:[1/8,0],xr:[0,44],sample:[[0,0],[8,1],[16,2],[24,3]][i]})),hints:["The first point is (0, 0), the start.","Look at the dots. Read x from the bottom (0, 8, 16, 24, 40) and y from the side.","Examples: (8, 1), (16, 2), (24, 3), (40, 5)."],sol:`<b class="t">Four points:</b> (0, 0), (8, 1), (16, 2), (24, 3). (40, 5) works too.`},
+      {id:"5-2",star:true,html:`<p><b>B.</b> Find the slope of the line. Use the points <b>(8, 1)</b> and <b>(24, 3)</b>.</p><div class="eq">rise = 3 ${M} 1 = {0} &nbsp;&nbsp; run = 24 ${M} 8 = {1}</div><div class="eq">slope = ${fr("rise","run")} = {2} <span class="small">(simplified)</span></div>`,
+        fields:[{k:"int",a:2},{k:"int",a:16},{k:"frac",a:[1,8],s:true}],hints:["rise = 2nd y minus 1st y. run = 2nd x minus 1st x.","Put the rise on top: 2 over 16. Simplify by dividing by 2."],sol:`<b class="t">How:</b> rise = 2, run = 16. ${fr(2,16)} = ${fr(1,8)}.`},
+      {id:"5-3",star:true,html:`<p><b>C.</b> Write an equation of the line. It goes through (0, 0).</p><div class="eq">y = {0} x</div>`,fields:[{k:"frac",a:[1,8],s:true}],hints:["The equation is y = m x. What is m?","m is the slope you just found."],sol:`<b class="t">How:</b> m = ${fr(1,8)}, so <b>y = ${fr(1,8)}x</b>.`},
+      mc("5-4","What does the slope mean for Caleb?",["He runs 1 mile every 8 minutes","He runs 8 miles every minute","He runs 1 minute every 8 miles"],0,["Slope is y per 1 x, but ratio 1 over 8 also means: 1 mile for every 8 minutes."],`Slope = ${fr(1,8)}: Caleb runs <b>1 mile every 8 minutes</b>.`)
+    ]});
+
+  /* ===== 6. Printer and gas ===== */
+  const plotPr={xr:[0,5],yr:[0,10],gx:1,gy:2,lx:1,ly:2,unit:44,unity:22,xtitle:"Complete pages printed",ytitle:"Time (s)",maxw:300,cid:"pp"};
+  const plotGas={xr:[0,5],yr:[0,12],gx:1,gy:3,lx:1,ly:3,unit:44,unity:14.7,xtitle:"Gas (gallons)",ytitle:"Cost ($)",maxw:300,cid:"pg"};
+  add({id:"6",title:"Tables, Graphs, and Unit Rate",min:15,gen:"B3",
+    learn:`<p><b>Table to graph:</b> each row is an ordered pair (x, y). Go <b>right x</b> first, then <b>up y</b>. Plot the dot.</p><p><b>Discrete</b> graph: only separate points make sense (like whole pages or whole people). Do not connect the dots.</p><p><b>Continuous</b> graph: every amount in between makes sense (like gallons or hours). Connect the dots with a line.</p><p><b>Unit rate</b> = y per 1 x = ${fr("y","x")}. Always <b>write its label</b>. The equation is y = (unit rate) x.</p>`,
+    watch:{graph:s=>svgGraph({xr:[0,4],yr:[0,10],gx:1,gy:1,lx:1,ly:2,unit:40,unity:22,cid:"w6",xtitle:"Cups made",ytitle:"Time (min)",maxw:300,pts:s>=2?[{x:0,y:0,big:false},{x:1,y:3,big:false},{x:2,y:6,big:false},{x:3,y:9,big:false}]:[]}),
+      steps:["<b>A machine makes cups.</b> Table: cups x = 0, 1, 2, 3 and minutes y = 0, 3, 6, 9.","<b>Graph it:</b> the pairs are (0, 0), (1, 3), (2, 6), (3, 9). For (1, 3) go right 1, then up 3.","<b>Discrete or continuous?</b> You can only make whole cups, so the points are <b>discrete</b>. Do not connect them.","<b>What does (2, 6) mean?</b> Making 2 cups takes 6 minutes.",`<b>Unit rate:</b> ${fr(6,2)} = <b>3 minutes per cup</b>. The equation is <b>y = 3x</b>.`]},
+    items:[
+      {id:"6-1",star:true,html:`<p><b>12A.</b> A printer prints at a constant rate. Graph the ordered pairs from the table. Tap a spot on the grid to place a dot. Tap again to remove it.</p>${T2("Pages printed",[0,1,3,4],"Time (s)",[0,2,6,8])}<p>{0}</p>`,
+        fields:[{k:"plot",a:[[0,0],[1,2],[3,6],[4,8]],cfg:plotPr}],hints:["Each pair is (pages, seconds). For (1, 2): go right 1, then up 2.","The four pairs are (0, 0), (1, 2), (3, 6), (4, 8)."],sol:`<b class="t">Points:</b> (0, 0), (1, 2), (3, 6), (4, 8).`},
+      {id:"6-2",star:true,html:`<p><b>12B.</b> Did you make a discrete graph or a continuous graph? Why?</p><div class="eq">{0}</div><div class="eq">{1}</div>`,
+        fields:[{k:"choice",opts:["discrete","continuous"],a:0},{k:"choice",opts:["You can only print whole pages, so the points stay separate","Any amount in between makes sense, so connect the dots","The graph is a straight line"],a:0}],hints:["Can the printer print half of a complete page?","Complete pages are whole numbers only."],sol:`<b class="t">How:</b> The graph is <b>discrete</b>. Only whole numbers of pages make sense, so the dots are not connected.`},
+      mc("6-3","<b>12C.</b> What does the point (3, 6) represent?",["The printer prints 3 pages in 6 seconds","The printer prints 6 pages in 3 seconds","The printer prints 9 pages"],0,["The point is (x, y). x is pages printed. y is time in seconds."],"(3, 6): x = 3 pages and y = 6 seconds. So 3 pages take 6 seconds."),
+      {id:"6-4",star:true,html:`<p><b>12D.</b> What is the unit rate? Use (3, 6). Label it correctly.</p><div class="eq">${fr("y","x")} = ${fr(6,3)} = {0} {1}</div>`,
+        fields:[{k:"int",a:2},{k:"choice",opts:["seconds per page","pages per second"],a:0}],hints:[`Divide y by x: ${fr(6,3)}.`,"y is seconds and x is pages. Which unit comes first? y per x."],sol:`<b class="t">How:</b> ${fr(6,3)} = 2. y is seconds and x is pages, so the unit rate is <b>2 seconds per page</b>.`},
+      {id:"6-5",star:true,html:`<p><b>12E.</b> Write an equation for the time to print, y, for any number of pages, x.</p><div class="eq">y = {0} x</div>`,fields:[{k:"int",a:2}],hints:["The equation is y = m x. The unit rate is m."],sol:`<b class="t">How:</b> m = 2, so <b>y = 2x</b>.`},
+      {id:"6-6",star:true,html:`<p><b>13.</b> The cost of gas is y = 3x. x is gallons and y is dollars. Complete the table using the equation.</p><table class="dt"><tr><th>Gas (gallons) x</th><td>0</td><td>1</td><td>2</td><td>3</td><td>4</td></tr><tr><th>Cost ($) y</th><td>{0}</td><td>{1}</td><td>{2}</td><td>{3}</td><td>{4}</td></tr></table>`,
+        fields:[0,3,6,9,12].map(v=>({k:"int",a:v})),hints:["Put the x-value in the equation. y = 3x, so multiply x by 3.","For x = 2: y = 3 × 2."],sol:`<b class="t">How:</b> y = 3 × x. 3×0 = 0, 3×1 = 3, 3×2 = 6, 3×3 = 9, 3×4 = 12.`},
+      {id:"6-7",star:true,html:`<p>Graph the cost of gas. Use the pairs from your table. Tap the grid to place each dot.</p><p>{0}</p>`,
+        fields:[{k:"plot",a:[[0,0],[1,3],[2,6],[3,9],[4,12]],cfg:plotGas}],hints:["The pairs are (0, 0), (1, 3), (2, 6), (3, 9), (4, 12).","For each pair: go right x, then up y."],sol:`<b class="t">Points:</b> (0, 0), (1, 3), (2, 6), (3, 9), (4, 12).`},
+      {id:"6-8",star:true,html:`<p>Is the gas graph continuous or discrete? Why?</p><div class="eq">{0}</div><div class="eq">{1}</div>`,
+        fields:[{k:"choice",opts:["discrete","continuous"],a:1},{k:"choice",opts:["You can buy any amount of gas, even part of a gallon, so connect the dots","You can only buy whole gallons","The cost is a whole number"],a:0}],hints:["Can you buy 1.5 gallons of gas?","If every amount in between works, the graph is continuous."],sol:`<b class="t">How:</b> The graph is <b>continuous</b>. You can buy any amount of gas, so every point between the dots makes sense. Connect them with a line.`}
+    ]});
+
+  /* ===== 7. Compare rates ===== */
+  const gSq={xr:[0,11],yr:[0,12],gx:1,gy:1,lx:2,ly:2,xfmt:x=>String(x/10),unit:26,unity:19,cid:"sq",xtitle:"Time (hours)",ytitle:"Distance (miles)",maxw:340,line:[[0,0],[10,11]],
+    pts:[{x:3,y:3.3,l:"(0.3, 3.3)",dx:8,dy:14,fs:11},{x:5,y:5.5,l:"(0.5, 5.5)",dx:8,dy:14,fs:11},{x:7,y:7.7,l:"(0.7, 7.7)",dx:8,dy:14,fs:11},{x:10,y:11,l:"(1, 11)",dx:-52,dy:16,fs:11}]};
+  add({id:"7",title:"Compare Rates: Jackrabbit, Fox, Squirrel",min:12,gen:"B1",
+    learn:`<p><b>Constant rate?</b> Divide <b>y by x</b> for each pair. If you get the <b>same number</b> every time, the rate is constant. That number is the <b>unit rate</b> (speed).</p><p><b>Compare speeds:</b> the bigger unit rate is faster.</p><p><b>How much farther?</b> Find the distance for each animal (speed × time), then subtract.</p>`,
+    watch:{graph:null,steps:["<b>Ana and Ben run.</b> Ana: 0.5 hours → 4 miles, 1 hour → 8 miles. Ben runs 6 miles per hour.",`<b>Ana's rate:</b> ${fr(4,"0.5")} = 8 and ${fr(8,1)} = 8. Same, so constant: <b>8 miles per hour</b>.`,"<b>Who is faster?</b> 8 is bigger than 6, so <b>Ana</b> is faster.","<b>3 hours:</b> Ana goes 8 × 3 = 24 miles. Ben goes 6 × 3 = 18 miles. Ana goes 24 − 18 = <b>6 miles farther</b>."]},
+    pviz:`<p>A researcher recorded the speeds of a <b>jackrabbit</b>, a <b>gray fox</b>, and a <b>squirrel</b>. The gray fox's speed is <b>35 miles per hour</b>.</p>${T2("Jackrabbit: time (hours)",[0,0.5,1],"Distance (miles)",[0,22,44])}${svgGraph(gSq)}<p class="small">Squirrel graph. The dots are labeled (hours, miles).</p>`,
+    items:[
+      {id:"7-1",star:true,html:`<p><b>1.</b> Did the jackrabbit run at a constant rate? How do you know?</p><div class="eq">${fr(22,"0.5")} = {0} &nbsp;&nbsp; ${fr(44,1)} = {1}</div><div class="eq">Constant rate? {2}</div>`,
+        fields:[{k:"int",a:44},{k:"int",a:44},{k:"choice",opts:["Yes, same unit rate each time","No, the rates are different"],a:0}],hints:[`Divide the distance by the time for each pair. ${fr(22,"0.5")} = 44.`,"Both give 44, the same number."],sol:`<b class="t">How:</b> ${fr(22,"0.5")} = 44 and ${fr(44,1)} = 44. The same every time, so the rate is <b>constant</b>.`},
+      {id:"7-2",star:true,html:`<p><b>2.</b> Did the squirrel run at a constant rate? Use the dots on the graph.</p><div class="eq">${fr("3.3","0.3")} = {0} &nbsp; ${fr("5.5","0.5")} = {1} &nbsp; ${fr("7.7","0.7")} = {2}</div><div class="eq">Constant rate? {3}</div>`,
+        fields:[{k:"int",a:11},{k:"int",a:11},{k:"int",a:11},{k:"choice",opts:["Yes, same unit rate each time","No, the rates are different"],a:0}],hints:[`Divide miles by hours. ${fr("3.3","0.3")} = 11.`,"All the answers are 11. Also, the dots are on a straight line through (0, 0)."],sol:`<b class="t">How:</b> Each pair gives 11. The same every time, so the squirrel's rate is <b>constant</b>.`},
+      {id:"7-3",star:true,html:`<p><b>3.</b> How fast does the squirrel run?</p><div class="eq">{0} {1}</div>`,fields:[{k:"int",a:11},{k:"choice",opts:["miles per hour","hours per mile"],a:0}],hints:["The unit rate you found in problem 2."],sol:`<b class="t">How:</b> The squirrel runs <b>11 miles per hour</b>.`},
+      {id:"7-4",star:true,html:`<p><b>4.</b> How fast does the jackrabbit run?</p><div class="eq">{0} {1}</div>`,fields:[{k:"int",a:44},{k:"choice",opts:["miles per hour","hours per mile"],a:0}],hints:["The unit rate you found in problem 1."],sol:`<b class="t">How:</b> The jackrabbit runs <b>44 miles per hour</b>.`},
+      {id:"7-5",star:true,html:`<p><b>5A.</b> Complete the sentences.</p><div class="eq">The gray fox ran at a speed of {0} miles per hour.</div><div class="eq">The squirrel ran {1} than the gray fox.</div><div class="eq">The jackrabbit ran {2} than the gray fox.</div>`,
+        fields:[{k:"int",a:35},{k:"choice",opts:["faster","slower"],a:1},{k:"choice",opts:["faster","slower"],a:0}],hints:["The fox is 35. The squirrel is 11. Is 11 more or less than 35?","The jackrabbit is 44. Is 44 more or less than 35?"],sol:`<b class="t">How:</b> Fox = 35 mph. Squirrel = 11, which is less than 35, so <b>slower</b>. Jackrabbit = 44, which is more than 35, so <b>faster</b>.`},
+      mc("7-6","<b>5B.</b> Which animal ran the fastest?",["jackrabbit","gray fox","squirrel"],0,["Compare 44, 35, and 11. Which is the biggest?"],"44 is the biggest speed, so the <b>jackrabbit</b> ran the fastest."),
+      {id:"7-7",star:true,html:`<p><b>6.</b> After 3 hours, how much farther would the fastest animal (jackrabbit) have traveled than the slowest animal (squirrel)?</p><div class="eq">Jackrabbit: 44 × 3 = {0} miles</div><div class="eq">Squirrel: 11 × 3 = {1} miles</div><div class="eq">Difference: {0b} ${M} {1b} = {2} miles</div>`.replace("{0b}","132").replace("{1b}","33"),
+        fields:[{k:"int",a:132},{k:"int",a:33},{k:"int",a:99}],hints:["Multiply each speed by 3 hours.","Subtract the smaller distance from the larger."],sol:`<b class="t">How:</b> 44 × 3 = 132. 11 × 3 = 33. 132 − 33 = <b>99 miles</b> farther.`},
+      mc("7-8","<b>7.</b> What does (0, 0) represent for each of the animals?",["At the start (0 hours), each animal has gone 0 miles","Each animal runs 0 miles per hour","Each animal has gone 1 mile in 1 hour"],0,["The point is (x, y) = (time, distance). Both are 0."],"(0, 0) means <b>0 hours, 0 miles</b>: the start of the run."),
+    ]});
+
+  /* ===== 8. Find y from a graph ===== */
+  const base8={xr:[-5,5],yr:[-5,5],unit:30,cid:"cfu"};
+  add({id:"8",title:"Reading y from a Graph",min:7,gen:null,
+    learn:`<p><b>To find y for a given x:</b></p><p>1. Find x on the bottom axis.<br>2. Go <b>straight up or down</b> to the line.<br>3. Go <b>straight across</b> to the y-axis and read y.</p><p>Careful: this kind of line may <b>not</b> go through (0, 0). The y-value when x = 0 is where the line crosses the y-axis.</p>`,
+    watch:{graph:s=>svgGraph({...base8,cid:"w8",line:[[0,1],[2,3]],segs:[...(s>=2?[{a:[2,0],b:[2,3],col:"#d23b2e"}]:[]),...(s>=3?[{a:[2,3],b:[0,3],col:"#2563c9"}]:[])],pts:s>=2?[{x:2,y:3,big:false}]:[]}),
+      steps:["<b>Find y when x = 2</b> on this line.","Find 2 on the bottom axis. Go <b>straight up</b> to the line.","From the line go <b>straight across</b> to the y-axis. It lands on 3. So <b>y = 3</b>.","Check: when x = 0 the line crosses the y-axis at 1. This line does not pass through (0, 0)."]},
+    pviz:svgGraph({...base8,cid:"cfu2",line:[[0,3],[2,4]]})+`<p class="small">Use this line for problems 1 to 5. Hint: this line goes up ${fr(1,2)} for every 1 to the right.</p>`,
+    items:[
+      {id:"8-1",star:true,html:`<p>Use the graph to find the value of y for each x.</p><div class="eq">x = 2:  y = {0}</div><div class="eq">x = 1:  y = {1}</div><div class="eq">x = 0:  y = {2}</div><div class="eq">x = ${M}1:  y = {3}</div><div class="eq">x = ${M}2:  y = {4}</div>`,
+        fields:[{k:"int",a:4},{k:"int",a:3.5},{k:"int",a:3},{k:"int",a:2.5},{k:"int",a:2}],hints:["For x = 0, the line crosses the y-axis at 3.",`The line goes up ${fr(1,2)} for every 1 to the right. So going right 1 adds 0.5 to y. Going left 1 takes away 0.5.`,"Check: y = 3, 3.5, 4 as x goes 0, 1, 2."],sol:`<b class="t">Answers:</b> x = 2 → 4, x = 1 → 3.5, x = 0 → 3, x = ${M}1 → 2.5, x = ${M}2 → 2. Each step right adds ${fr(1,2)}.`}
+    ]});
+
+  /* ===== 9. Map scale ===== */
+  add({id:"9",title:"Scale and Proportion on a Map",min:8,gen:"B3",
+    learn:`<p>A map scale is a proportional relationship. The <b>slope</b> is the <b>unit rate</b>: actual miles for 1 millimeter on the map.</p><div class="eq">slope = ${fr("actual distance","map distance")} = ${fr("y","x")}</div><p><b>Find the actual distance:</b> multiply the map distance by the slope.</p><p><b>Find the map distance:</b> <b>divide</b> the actual distance by the slope.</p>`,
+    watch:{graph:null,steps:["<b>A different map:</b> 5 mm on the map = 20 miles. 10 mm = 40 miles.",`<b>Slope:</b> ${fr(20,5)} = <b>4 miles per mm</b>.`,"<b>Map says 12 mm. Actual distance?</b> Multiply: 12 × 4 = <b>48 miles</b>.","<b>Actual distance is 100 miles. Map distance?</b> Divide: ${fr(100,4)} = <b>25 mm</b>."]},
+    pviz:`<p>An atlas has a map of Ohio. The table shows data from the key on the map.</p>${T2("Distance on map (mm), x",[10,20,30,40],"Actual distance (mi), y",[25,50,75,100])}`,
+    items:[
+      {id:"9-1",star:true,html:`<p><b>6.</b> Find the slope of the line. Use the first column.</p><div class="eq">slope = ${fr("y","x")} = ${fr(25,10)} = {0} <span class="small">(you can write 2.5)</span></div>`,fields:[{k:"frac",a:[5,2],s:true}],hints:["Divide 25 by 10.",`${fr(25,10)} = 2.5. As a fraction, ${fr(25,10)} simplifies to ${fr(5,2)}.`],sol:`<b class="t">How:</b> ${fr(25,10)} = 2.5. The slope is <b>2.5 miles per millimeter</b>.`},
+      {id:"9-2",star:true,html:`<p><b>7.</b> The map distance between Toledo and Columbus is 48 millimeters. What is the actual distance?</p><div class="eq">actual = 2.5 × {0} = {1} miles</div>`,fields:[{k:"int",a:48},{k:"int",a:120}],hints:["Actual distance = slope × map distance. Multiply.","2.5 × 48. Try 2 × 48 = 96 and 0.5 × 48 = 24, then add."],sol:`<b class="t">How:</b> 2.5 × 48 = 96 + 24 = <b>120 miles</b>.`},
+      {id:"9-3",star:true,html:`<p><b>8.</b> Cincinnati is about 225 miles from Cleveland. What is the distance between these cities on the map?</p><div class="eq">map = ${fr(225,"{0}")} = {1} mm</div>`,fields:[{k:"int",a:2.5},{k:"int",a:90}],hints:["You know the actual miles. To get the map distance, divide by the slope.",`${fr(225,"2.5")}. Try 2.5 × 90 = 225, or double both numbers: ${fr(450,5)}.`],sol:`<b class="t">How:</b> ${fr(225,"2.5")} = <b>90 mm</b>. Check: 2.5 × 90 = 225 ✓.`}
+    ]});
+})();
+
+/* ---------- state ---------- */
+const KEYS="m5-review1-v1";
+let S={name:"",cur:0,items:{},watch:{},extras:{},secs:0,started:false};
+let teacher=false;
+try{const raw=localStorage.getItem(KEYS);if(raw)S={...S,...JSON.parse(raw)};}catch(e){}
+try{teacher=/teacher/.test(location.hash);}catch(e){}
+function save(){try{localStorage.setItem(KEYS,JSON.stringify(S));}catch(e){}}
+const $=(s,e=document)=>e.querySelector(s);
+const app=$("#app");
+const stOf=id=>(S.items[id]=S.items[id]||{done:false,att:0,first:null,hints:0,rev:false});
+const stepDone=st=>st.items.filter(i=>i.star).every(i=>S.items[i.id]&&S.items[i.id].done);
+const maxOpen=()=>STEPS.length-1;
+const allDone=()=>STEPS.every(stepDone);
+const starCount=()=>{let d=0,t=0;STEPS.forEach(s=>s.items.filter(i=>i.star).forEach(i=>{t++;if(S.items[i.id]&&S.items[i.id].done)d++;}));return[d,t];};
+setInterval(()=>{if(S.started&&!document.hidden&&!allDone()){S.secs+=5;save();}},5000);
+
+/* ---------- fields ---------- */
+function widget(f,i,done){
+  if(f.k==="frac")return `<span class="fr fin"><input class="in sm" data-i="${i}" data-p="n" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="top number"><input class="in sm" data-i="${i}" data-p="d" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="bottom number (leave empty for a whole number)"></span>`;
+  if(f.k==="plot")return `<div class="plotw" data-pw="${i}">${svgGraph({...f.cfg,plot:true,pi:i})}<div class="small">Tap a spot to place a dot. Tap a dot again to remove it. <b class="pc" data-pc="${i}">0 dots</b></div></div>`;
+  if(f.k==="pt")return `<input class="in pt" data-i="${i}" placeholder="(x, y)" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="ordered pair">`;
+  if(f.k==="choice")return `<span class="chs">${f.opts.map((o,j)=>`<button type="button" class="chb" data-i="${i}" data-v="${j}">${o}</button>`).join("")}</span>`;
+  return `<input class="in" data-i="${i}" data-p="v" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="answer">`;
+}
+function parsePt(s){const m=String(s).replace(/[−–—]/g,"-").match(/^\s*\(?\s*(-?\d+(?:\.\d+)?)\s*[,\s]\s*(-?\d+(?:\.\d+)?)\s*\)?\s*$/);return m?[+m[1],+m[2]]:null;}
+function fieldEls(card,i){return [...card.querySelectorAll(`[data-i="${i}"]`)];}
+function evalField(card,f,i){
+  if(f.k==="choice"){const b=card.querySelector(`.chb.on[data-i="${i}"]`);if(!b)return{st:"empty"};return{st:+b.dataset.v===f.a?"ok":"bad"};}
+  if(f.k==="plot"){
+    const on=[...card.querySelectorAll(`.hot.on[data-i="${i}"]`)].map(e=>[+e.dataset.x,+e.dataset.y]);
+    if(!on.length)return{st:"empty"};
+    const key=p=>p[0]+","+p[1],A=new Set(f.a.map(key)),B=new Set(on.map(key));
+    const miss=[...A].filter(k=>!B.has(k)).length,extra=[...B].filter(k=>!A.has(k)).length;
+    if(!miss&&!extra)return{st:"ok"};
+    let tip=`You placed ${on.length} dot${on.length===1?"":"s"}. You need ${f.a.length}.`;
+    if(on.length===f.a.length)tip="One or more dots are in the wrong spot. For each pair, go right x first, then up y.";
+    return{st:"bad",tip};
+  }
+  if(f.k==="pt"){
+    const el=card.querySelector(`input[data-i="${i}"]`);if(!el.value.trim())return{st:"empty"};
+    const p=parsePt(el.value);
+    if(!p)return{st:"bad",tip:"Type a point like (8, 1)."};
+    const [m,b0]=f.line;
+    if(p[0]<f.xr[0]||p[0]>f.xr[1]||Math.abs(p[1]-(m*p[0]+(b0||0)))>1e-6)return{st:"bad",tip:"That point is not on the line."};
+    if(!Number.isInteger(p[1]))return{st:"bad",tip:"Pick a point where the line crosses a corner of the grid."};
+    return{st:"ok",p};
+  }
+  const tol=f.tol||1e-6,t=target(f.a);
+  if(f.k==="frac"){
+    const n=card.querySelector(`input[data-i="${i}"][data-p="n"]`),d=card.querySelector(`input[data-i="${i}"][data-p="d"]`);
+    if(!n.value.trim())return{st:"empty"};
+    const nv=parseNum(n.value),dt=d.value.trim(),dv=dt===""?1:parseNum(dt);
+    if(isNaN(nv)||isNaN(dv)||dv===0)return{st:"bad",tip:"Use numbers only. Type - for a negative sign."};
+    const val=nv/dv;
+    if(Math.abs(val-t)>tol)return{st:"bad",val,t};
+    if(f.s&&dt!==""&&Number.isInteger(nv)&&Number.isInteger(dv)&&gcd(Math.abs(nv),Math.abs(dv))>1)return{st:"simp"};
+    return{st:"ok"};
+  }
+  const el=card.querySelector(`input[data-i="${i}"]`);
+  if(!el.value.trim())return{st:"empty"};
+  const v=parseNum(el.value);
+  if(isNaN(v))return{st:"bad",tip:"Use numbers only. Type - for a negative sign."};
+  return Math.abs(v-t)<=tol?{st:"ok"}:{st:"bad",val:v,t};
+}
+function mark(card,f,i,r){
+  if(f.k==="plot"){const w=card.querySelector(`.plotw[data-pw="${i}"]`);w.classList.remove("ok","bad");if(r&&r.st==="ok")w.classList.add("ok");else if(r&&r.st==="bad")w.classList.add("bad");return;}
+  fieldEls(card,i).forEach(el=>{
+    el.classList.remove("ok","bad","simp");
+    if(r&&r.st==="ok")el.classList.add("ok");
+    else if(r&&r.st==="bad")el.classList.add("bad");
+    else if(r&&r.st==="simp")el.classList.add("simp");
+  });
+  if(f.k==="choice"&&r&&r.st==="bad")fieldEls(card,i).forEach(el=>el.classList.remove("on"));
+}
+function fillAnswers(card,item){
+  item.fields.forEach((f,i)=>{
+    if(f.k==="plot"){const A=new Set(f.a.map(p=>p.join(",")));fieldEls(card,i).forEach(el=>el.classList.toggle("on",A.has(el.dataset.x+","+el.dataset.y)));updPc(card,i);return;}
+    if(f.k==="pt"){card.querySelector(`input[data-i="${i}"]`).value=`(${f.sample[0]}, ${f.sample[1]})`;return;}
+    if(f.k==="choice"){fieldEls(card,i).forEach(el=>{el.classList.toggle("on",+el.dataset.v===f.a);});return;}
+    if(f.k==="frac"){const a=f.a;const n=card.querySelector(`input[data-i="${i}"][data-p="n"]`),d=card.querySelector(`input[data-i="${i}"][data-p="d"]`);
+      if(Array.isArray(a)){n.value=fmt(a[0]);d.value=a[1];}else{n.value=fmt(a);d.value="";}return;}
+    card.querySelector(`input[data-i="${i}"]`).value=fmt(f.a);
+  });
+}
+function updPc(card,i){const n=card.querySelectorAll(`.hot.on[data-i="${i}"]`).length,e=card.querySelector(`[data-pc="${i}"]`);if(e)e.textContent=n+(n===1?" dot":" dots");}
+function lockCard(card,item){
+  card.classList.add("done");card.querySelectorAll(".plotw").forEach(w=>w.classList.add("done"));
+  card.querySelectorAll("input").forEach(el=>{el.disabled=true;el.classList.add("ok");});
+  card.querySelectorAll(".chb").forEach(el=>{el.disabled=true;if(el.classList.contains("on"))el.classList.add("ok");});
+  const a=card.querySelector(".acts");if(a)a.hidden=true;
+}
+
+/* ---------- item card ---------- */
+function itemCard(item,num){
+  const st=stOf(item.id);
+  const card=document.createElement("section");card.className="item";card.dataset.id=item.id;
+  const body=item.html.replace(/\{(\d+)\}/g,(m,i)=>widget(item.fields[+i],+i));
+  card.innerHTML=`<div class="tag">${item.star?'<span class="star" title="Do this one first">★</span>':'<span style="width:20px"></span>'}<span>${item.gen===false||item.id.startsWith("g")?(item.id.startsWith("g")?"Extra practice":"Problem "+num):"Problem "+num}</span></div>${body}
+  <div class="acts"><button class="btn" data-act="check" type="button">Check</button><button class="btn ghost sm" data-act="hint" type="button"${item.hints&&item.hints.length?"":" hidden"}>Hint</button><button class="btn ghost sm" data-act="show" type="button" hidden>Show me how</button></div>
+  <div class="hints"></div><div class="fb" hidden></div><div class="sol" hidden></div>`;
+  const fb=$(".fb",card),sol=$(".sol",card),hintsEl=$(".hints",card);
+  const setFb=(cls,html)=>{fb.className="fb "+cls;fb.innerHTML=html;fb.hidden=false;};
+  const hintBtn=$('[data-act="hint"]',card),showBtn=$('[data-act="show"]',card);
+  const paintHints=()=>{
+    hintsEl.innerHTML=(item.hints||[]).slice(0,st.hints).map((h,i)=>`<div class="box hint"><h3>Hint ${i+1}</h3>${h}</div>`).join("");
+    const left=(item.hints||[]).length-st.hints;hintBtn.textContent=st.hints?`Another hint (${left} left)`:"Hint";hintBtn.hidden=!(item.hints&&item.hints.length)||left<=0;
+  };
+  const showSol=()=>{sol.innerHTML=item.sol;sol.hidden=false;};
+  paintHints();
+  if(st.att>=2&&!st.done)showBtn.hidden=false;
+  if(st.rev){showSol();}
+  if(st.done){fillAnswers(card,item);lockCard(card,item);setFb("good","✓ Done"+(st.first?"":" (you worked it out)"));if(st.rev)showSol();}
+
+  card.addEventListener("click",e=>{
+    const hot=e.target.closest(".hot");
+    if(hot&&!st.done){hot.classList.toggle("on");updPc(card,+hot.dataset.i);const w=card.querySelector(`.plotw[data-pw="${hot.dataset.i}"]`);if(w)w.classList.remove("bad");fb.hidden=true;return;}
+    const t=e.target.closest("button");if(!t||st.done)return;
+    if(t.classList.contains("chb")){
+      card.querySelectorAll(`.chb[data-i="${t.dataset.i}"]`).forEach(b=>{b.classList.remove("on","bad");});t.classList.add("on");fb.hidden=true;return;}
+    const act=t.dataset.act;
+    if(act==="check")doCheck();
+    if(act==="hint"){st.hints=Math.min(st.hints+1,item.hints.length);save();paintHints();}
+    if(act==="show"){st.rev=true;save();showSol();
+      card.querySelectorAll("input").forEach(el=>{el.value="";el.classList.remove("ok","bad","simp");});
+      card.querySelectorAll(".chb").forEach(el=>el.classList.remove("on","bad","ok"));
+      card.querySelectorAll(".hot.on").forEach(el=>el.classList.remove("on"));card.querySelectorAll(".pc").forEach(e=>e.textContent="0 dots");
+      setFb("warn","Read the steps above. Then type the answer yourself to finish this problem.");}
+  });
+  card.addEventListener("input",e=>{if(e.target.classList&&e.target.classList.contains("in")){e.target.classList.remove("bad","simp","ok");}});
+  card.addEventListener("keydown",e=>{if(e.key==="Enter"&&e.target.tagName==="INPUT"&&!st.done){e.preventDefault();doCheck();}});
+
+  function doCheck(){
+    const res=item.fields.map((f,i)=>evalField(card,f,i));
+    if(res.some(r=>r.st==="empty")){setFb("warn","Fill in every box first, then press Check.");return;}
+    let ok=res.every(r=>r.st==="ok");
+    if(ok&&item.distinct){const seen=new Set();res.forEach((r,i)=>{const k=r.p.join(",");if(seen.has(k)){r.st="bad";r.tip="Each point must be different.";}seen.add(k);});ok=res.every(r=>r.st==="ok");}
+    if(st.first===null)st.first=ok;
+    if(ok){
+      st.done=true;res.forEach((r,i)=>mark(card,item.fields[i],i,r));lockCard(card,item);
+      setFb("good",st.first?"✓ Correct! Nice work.":"✓ Correct! You fixed it.");
+      save();refreshChrome();return;
+    }
+    st.att++;
+    res.forEach((r,i)=>mark(card,item.fields[i],i,r));
+    let msg;
+    const simp=res.some(r=>r.st==="simp");
+    const bad=res.find(r=>r.st==="bad");
+    if(simp&&!bad)msg="Right value! Now <b>simplify</b>: divide the top and bottom by the same number.";
+    else{
+      msg=st.att===1?"Not yet. Look at the red boxes and try again.":"Still not right. Try a hint, or reread the green example.";
+      if(bad&&bad.tip)msg+=" "+bad.tip;
+      else if(bad&&bad.t!==undefined&&bad.t!==0){
+        if(Math.abs(bad.val+bad.t)<1e-6)msg+=" <b>Check the sign.</b> Down is negative. Subtracting a negative adds.";
+        else if(Math.abs(bad.t)!==1&&Math.abs(bad.val-1/bad.t)<1e-6)msg+=" <b>Did you flip it?</b> Rise (or y) goes on top.";
+      }
+    }
+    setFb(simp&&!bad?"warn":"bad",msg);
+    if(st.att>=2&&st.hints===0&&item.hints&&item.hints.length){st.hints=1;paintHints();}
+    if(st.att>=2)showBtn.hidden=false;
+    save();
+  }
+  return card;
+}
+
+/* ---------- chrome (top bar) ---------- */
+function refreshChrome(){
+  const open=maxOpen();
+  $("#chips").innerHTML=STEPS.map((s,i)=>`<button type="button" class="chip${i===S.cur?" cur":""}${stepDone(s)?" done":""}" data-go="${i}"${i>open?" disabled":""} aria-label="Step ${s.id==="F"?"Final":s.id}${stepDone(s)?" done":""}">${s.id==="F"?"Final":s.id}${stepDone(s)?" ✓":""}</button>`).join("");
+  const [d,t]=starCount();$("#barfill").style.width=(100*d/t)+"%";
+  $("#who").textContent=S.name?`${S.name}  ·  ★ ${d} of ${t}`:"";
+  const gate=$("#gate");if(gate&&S.cur<STEPS.length)paintGate(gate);
+  const sc=$("#starct");if(sc&&S.cur<STEPS.length){const st=STEPS[S.cur];const dn=st.items.filter(i=>i.star&&S.items[i.id]&&S.items[i.id].done).length;sc.textContent=`★ ${dn} of ${st.items.filter(i=>i.star).length}`;}
+}
+$("#chips").addEventListener("click",e=>{const b=e.target.closest("[data-go]");if(!b||b.disabled)return;S.cur=+b.dataset.go;save();render();scrollTo({top:0});});
+
+function paintGate(g){
+  const st=STEPS[S.cur],done=stepDone(st),left=st.items.filter(i=>i.star&&!(S.items[i.id]&&S.items[i.id].done)).length;
+  const last=S.cur===STEPS.length-1;
+  g.innerHTML=done?`<div><b>Step complete!</b><br><span class="small">You can keep practicing above, or move on.</span></div><button class="btn" type="button" id="nextbtn">${last?"See my results ▸":"Next step ▸"}</button>`
+    :`<div><b>${left} ★ problem${left===1?"":"s"} left</b><br><span class="small">Finish the ★ problems. Stuck? Skip ahead and come back later.</span></div><button class="btn ghost" type="button" id="nextbtn">${last?"See my results ▸":"Skip for now ▸"}</button>`;
+  const nb=$("#nextbtn",g);if(nb)nb.onclick=()=>{S.cur=Math.min(S.cur+1,STEPS.length);save();render();scrollTo({top:0});};
+}
+
+/* ---------- views ---------- */
+function startView(){
+  $("#top").hidden=true;
+  const has=S.started&&S.name;
+  app.innerHTML=`<h1>Module 5 Test Review: Day 1</h1><p class="sub">Slope, y = mx, and unit rates &nbsp;·&nbsp; Work at your own pace. Every step shows you how first.</p>
+  <div class="box learn"><h3>How this works</h3><ul class="how">
+    <li><i>1</i><span>Read the blue <b>LEARN IT</b> box. It is short.</span></li>
+    <li><i>2</i><span>Click <b>Next</b> in the green <b>WATCH ME</b> box. Someone solves one problem for you.</span></li>
+    <li><i>3</i><span>Do the <span class="star">★</span> problems. Press <b>Check</b>. The computer tells you right away.</span></li>
+    <li><i>4</i><span>Stuck? Press <b>Hint</b>. Still stuck? Press <b>Show me how</b>, then try it yourself.</span></li>
+    <li><i>5</i><span>Finish the ★ problems in each step, then go to the next step. Want more practice? Press <b>More practice</b>.</span></li></ul></div>
+  ${has?`<p>Welcome back, <b>${S.name.replace(/</g,"&lt;")}</b>.</p><div class="nextrow"><button class="btn" id="go" type="button">Continue where I left off ▸</button><button class="btn ghost sm" id="reset" type="button">I am someone else</button></div>`
+  :`<p><label for="nm"><b>First name and last initial</b></label></p><div class="nextrow"><input class="name" id="nm" maxlength="30" autocomplete="off" placeholder="Example: Sam R."><button class="btn" id="go" type="button">Start ▸</button></div><p class="small" id="nmerr"></p>`}
+  <p class="small" style="margin-top:28px">About 85 minutes for all 9 steps. Your teacher may tell you where to start. Your progress saves on this computer, so use the same computer and browser.</p>`;
+  const go=$("#go");
+  go.onclick=()=>{
+    if(!has){const v=$("#nm").value.trim();if(v.length<2){$("#nmerr").textContent="Please type your name first.";return;}S.name=v;S.started=true;S.cur=0;save();}
+    render();scrollTo({top:0});};
+  const nm=$("#nm");if(nm)nm.addEventListener("keydown",e=>{if(e.key==="Enter")go.click();});
+  const rs=$("#reset");if(rs)rs.onclick=()=>{if(rs.dataset.sure){try{localStorage.removeItem(KEYS);}catch(e){}S={name:"",cur:0,items:{},watch:{},extras:{},secs:0,started:false};startView();}else{rs.dataset.sure=1;rs.textContent="Press again to erase this progress";}};
+}
+
+function watchBox(step){
+  const w=step.watch,total=w.steps.length;
+  const box=document.createElement("section");box.className="box watch";
+  box.innerHTML=`<h3>Watch me (this one is already solved)</h3><div class="watch-body"><div class="watch-text" aria-live="polite"></div><div class="watch-g"></div></div><div class="nextrow"><button class="btn" type="button" data-w="next"></button></div>`;
+  const txt=$(".watch-text",box),g=$(".watch-g",box),btn=$("[data-w]",box);
+  let shown=S.watch[step.id]>=total?total:0;
+  function paint(first){
+    txt.innerHTML=shown?w.steps.slice(0,shown).map(t=>`<div class="ln">${t}</div>`).join(""):`<div class="ln small">Press <b>Next</b> to walk through the example.</div>`;
+    if(w.graph)g.innerHTML=w.graph(shown);else g.hidden=true;
+    btn.textContent=shown>=total?"Watch it again":(shown===0?"Next ▸":"Next ▸");
+    btn.className=shown>=total?"btn ghost sm":"btn";
+  }
+  btn.onclick=()=>{
+    if(shown>=total)shown=0;else shown++;
+    if(shown>=total){S.watch[step.id]=total;save();unlockPractice();}
+    paint();};
+  paint();
+  return box;
+}
+let unlockPractice=()=>{};
+
+function render(){
+  if(!S.started){startView();return;}
+  if(S.cur>=STEPS.length){summaryView();return;}
+  $("#top").hidden=false;
+  const step=STEPS[S.cur];
+  app.innerHTML="";
+  const head=document.createElement("div");head.className="stephead";
+  head.innerHTML=`<h2>${step.id==="F"?"Final":"Step "+step.id} &nbsp;·&nbsp; ${step.title}</h2><span class="badge">about ${step.min} min</span><span class="badge" id="starct"></span>`;
+  app.appendChild(head);
+  if(teacher){const t=document.createElement("p");t.className="small";t.textContent="Teacher preview: all steps are unlocked.";app.appendChild(t);}
+  const learn=document.createElement("section");learn.className="box learn";learn.innerHTML=`<h3>Learn it</h3>${step.learn}`;app.appendChild(learn);
+  let wb=null;
+  if(step.watch){wb=watchBox(step);app.appendChild(wb);}
+  const pr=document.createElement("div");app.appendChild(pr);
+  const lockmsg=document.createElement("p");lockmsg.className="lockmsg";lockmsg.textContent="Finish the green example (press Next) to unlock the problems.";
+  const holder=document.createElement("div");
+  const locked=()=>step.watch&&!(S.watch[step.id]>=step.watch.steps.length)&&!teacher;
+  unlockPractice=()=>{holder.classList.remove("locked");lockmsg.hidden=true;};
+  pr.appendChild(lockmsg);pr.appendChild(holder);
+  if(!locked()){holder.classList.remove("locked");lockmsg.hidden=true;}else holder.classList.add("locked");
+  const sub=document.createElement("h2");sub.textContent="Your turn";sub.style.fontSize="22px";holder.appendChild(sub);
+  const hn=document.createElement("p");hn.className="sub";hn.innerHTML=`<span class="star">★</span> problems come first. The others are extra practice.`;holder.appendChild(hn);
+  if(step.pviz){const v=document.createElement("div");v.innerHTML=step.pviz;holder.appendChild(v);}
+  step.items.forEach((it,i)=>holder.appendChild(itemCard(it,i+1)));
+  const ex=(S.extras[step.id]=S.extras[step.id]||[]);
+  const extraWrap=document.createElement("div");holder.appendChild(extraWrap);
+  ex.forEach(it=>extraWrap.appendChild(itemCard(it,0)));
+  if(step.gen&&GEN[step.gen]){
+    const mr=document.createElement("div");mr.className="more";mr.innerHTML=`<button class="btn ghost" type="button">More practice (new problem)</button>`;
+    mr.firstChild.onclick=()=>{const it=GEN[step.gen]();ex.push(it);save();const c=itemCard(it,0);extraWrap.appendChild(c);c.scrollIntoView({behavior:"smooth",block:"center"});};
+    holder.appendChild(mr);
+  }
+  const gate=document.createElement("div");gate.className="gate";gate.id="gate";app.appendChild(gate);
+  refreshChrome();
+}
+
+function summaryView(){
+  $("#top").hidden=false;refreshChrome();
+  let rows="",tf=0,tt=0,txt=`Name: ${S.name}\nTime: about ${Math.round(S.secs/60)} min\n`;
+  STEPS.forEach(s=>{
+    const all=[...s.items,...(S.extras[s.id]||[])].filter(i=>S.items[i.id]&&S.items[i.id].done);
+    const first=all.filter(i=>S.items[i.id].first).length,rev=all.filter(i=>S.items[i.id].rev).length,hint=all.filter(i=>S.items[i.id].hints>0).length;
+    const pct=all.length?Math.round(100*first/all.length):0;tf+=first;tt+=all.length;
+    const cls=!all.length?"r":pct>=80?"g":pct>=60?"y":"r",lab=!all.length?"Not done":pct>=80?"Strong":pct>=60?"Okay":"Review";
+    rows+=`<tr><td><b>${s.id==="F"?"Final":s.id}</b> ${s.title}</td><td class="num">${all.length}</td><td class="num">${pct}%</td><td><span class="pill ${cls}">${lab}</span></td></tr>`;
+    txt+=`${s.id==="F"?"Final":s.id}: ${first}/${all.length} right on the first try${rev?`, ${rev} needed the answer shown`:""}${hint?`, ${hint} used hints`:""}\n`;
+  });
+  const overall=tt?Math.round(100*tf/tt):0;txt+=`Overall first-try: ${overall}%`;
+  app.innerHTML=`<h1>${allDone()?"You finished!":"Your progress so far"}</h1><p class="sub">Show this page to your teacher.</p>
+  <div class="tiles"><div class="tile"><b>${S.name.replace(/</g,"&lt;")}</b><span>Name</span></div><div class="tile"><b class="num">${overall}%</b><span>Right on the first try</span></div><div class="tile"><b class="num">${Math.max(1,Math.round(S.secs/60))} min</b><span>Time working</span></div><div class="tile"><b class="num">${tt}</b><span>Problems finished</span></div></div>
+  <div style="overflow-x:auto"><table class="sum"><tr><th>Step</th><th>Done</th><th>First try</th><th></th></tr>${rows}</table></div>
+  <p class="small">&ldquo;Review&rdquo; means that step is worth another look. Go back to it with the step buttons at the top and press <b>More practice</b>.</p>
+  <h2 style="font-size:20px">Summary to copy</h2><textarea class="copy" id="cp" readonly>${txt}</textarea>
+  <div class="nextrow"><button class="btn" id="copy" type="button">Copy summary</button><span class="small" id="cpm"></span></div>`;
+  $("#copy").onclick=()=>{const ta=$("#cp");ta.select();
+    const done=ok=>{$("#cpm").textContent=ok?"Copied!":"Press Ctrl+C to copy.";};
+    try{navigator.clipboard.writeText(ta.value).then(()=>done(true),()=>done(false));}catch(e){done(false);}};
+}
+
+render();
+</script>
+
+</body></html>
